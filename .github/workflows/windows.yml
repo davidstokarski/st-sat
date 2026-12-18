@@ -67,7 +67,7 @@ jobs:
           "" | cmd /c "`"$($folder.FullName)\Install.cmd`""
           $vst3 = "$env:CommonProgramFiles\VST3\ST Sat.vst3"
           if (-not (Test-Path $vst3)) { throw "Install.cmd did not install the plug-in" }
-          & test-tools/StVst3HostTests.exe --snapshots arm-results $vst3
+          & test-tools/StVst3HostTests.exe --snapshots arm-results --allow-covered $vst3
           if ($LASTEXITCODE -ne 0) { throw "host test failed ($LASTEXITCODE)" }
           $p = Start-Process test-tools/pluginval.exe -PassThru -Wait -NoNewWindow -ArgumentList '--strictness-level', '8', '--validate-in-process', '--timeout-ms', '300000', '--validate', "`"$vst3`""
           if ($p.ExitCode -ne 0) { throw "pluginval failed ($($p.ExitCode))" }
