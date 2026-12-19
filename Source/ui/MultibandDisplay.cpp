@@ -1,30 +1,21 @@
 #include "MultibandDisplay.h"
+#include "Look.h"
 
 namespace stsat
 {
 
 namespace
 {
-    st::SpectrumAnalyzer::Options analyzerOptions()
-    {
-        st::SpectrumAnalyzer::Options o;
-        o.fftOrder = 12;            // 4096: shorter window = quicker, livelier response
-        o.hopSize = 0;              // a fresh FFT every display frame (in step with the monitor)
-        o.numDisplayPoints = 340;
-        o.minHz = 15.0f;
-        o.maxHz = 24000.0f;
-        o.attack = 0.55f;
-        o.releaseDbPerSec = 34.0f;
-        o.smoothingPasses = 3;
-        return o;
-    }
+    constexpr float specMinDb = -84.0f;
+    constexpr float backdropFade = 80.0f;   // the display's lower edge melts into the window over this height
+    constexpr int windowHeight = 690;       // what the backdrop is drawn for
 
-    constexpr float specMinDb = -84.0f, specMaxDb = 0.0f;
+    float ease (float t) noexcept { t = juce::jlimit (0.0f, 1.0f, t); return t * t * (3.0f - 2.0f * t); }
     constexpr float kLevelMin = -36.0f, kLevelMax = 24.0f;
 }
 
 MultibandDisplay::MultibandDisplay (StSatProcessor& p)
-    : proc (p), preSpectrum (p.preAnalyzer, analyzerOptions()), postSpectrum (p.postAnalyzer, analyzerOptions())
+    : proc (p), spectrum (p)
 {
     setOpaque (false);
     for (int i = 0; i < kMaxCrossovers; ++i)
@@ -37,9 +28,11 @@ MultibandDisplay::~MultibandDisplay() = default;
 void MultibandDisplay::setAnalyzerMode (AnalyzerMode m)
 {
     analyzerMode = m;
-    proc.preAnalyzer.setActive (m == AnalyzerMode::preAndPost);
-    proc.postAnalyzer.setActive (m != AnalyzerMode::off);
-    if (m == AnalyzerMode::off) { preSpectrum.clear(); postSpectrum.clear(); }
+    spectrum.setActive (m != AnalyzerMode::off);
+    spectrum.setWantsInput (m == AnalyzerMode::preAndPost);
+    proc.preAnalyzer.setActive (false);    // the display reads its own taps; nothing else empties these FIFOs
+    proc.postAnalyzer.setActive (false);
+    raster.markDirty();
     repaint();
 }
 
@@ -103,8 +96,25 @@ juce::Rectangle<float> MultibandDisplay::handleBounds (int b) const
 juce::Rectangle<float> MultibandDisplay::gripBounds (int i) const
 {
     const float x = xForHz (xoverPos[(size_t) i].current);
-    const float y = handleTop + (handleBottom - handleTop) * 0.42f;
-    return juce::Rectangle<float> (26.0f, 30.0f).withCentre ({ x, y });
+    return juce::Rectangle<float> (26.0f, 30.0f).withCentre ({ x, lineY (x) });
+}
+
+float MultibandDisplay::easeWidth (int i) const
+{
+    // narrow bands keep a level stretch around their handle
+    return juce::jmin (56.0f, 0.4f * getBandXRange (i).getLength(), 0.4f * getBandXRange (i + 1).getLength());
+}
+
+float MultibandDisplay::lineY (float x) const
+{
+    float y = handleY[0].current;
+    for (int i = 0; i < numBands() - 1; ++i)
+    {
+        const float w = juce::jmax (1.0f, easeWidth (i)), from = xForHz (xoverPos[(size_t) i].current) - w;
+        if (x <= from) break;
+        y += (handleY[(size_t) i + 1].current - y) * ease ((x - from) / (2.0f * w));
+    }
+    return y;
 }
 
 MultibandDisplay::Hit MultibandDisplay::hitTestAt (juce::Point<float> p) const
@@ -130,6 +140,7 @@ MultibandDisplay::Hit MultibandDisplay::hitTestAt (juce::Point<float> p) const
 void MultibandDisplay::resized()
 {
     plot = getLocalBounds().toFloat();
+    raster.setGeometry (plot.withTrimmedTop (48.0f), minHz, maxHz, specMinDb);
     for (int b = 0; b < kMaxBands; ++b)
         handleY[(size_t) b].snap (yForDrive (proc.apvts.getRawParameterValue (ids::band (b, "level"))->load()));
 }
@@ -138,11 +149,7 @@ void MultibandDisplay::frame (double dt)
 {
     bool changed = false;
 
-    if (analyzerMode != AnalyzerMode::off)
-    {
-        changed |= postSpectrum.update (dt);
-        if (analyzerMode == AnalyzerMode::preAndPost) changed |= preSpectrum.update (dt);
-    }
+    if (spectrum.update (dt)) { raster.markDirty(); changed = true; }
 
     for (int b = 0; b < kMaxBands; ++b)
     {
@@ -186,9 +193,9 @@ void MultibandDisplay::frame (double dt)
 //==============================================================================
 void MultibandDisplay::paint (juce::Graphics& g)
 {
-    drawColumns (g);
-    drawSpectrum (g);
-    drawCrossovers (g);
+    paintScene (g);
+    drawLevelLine (g);
+    drawGrips (g);
     drawHandles (g);
     drawModDots (g);
 
@@ -202,128 +209,158 @@ void MultibandDisplay::paint (juce::Graphics& g)
     }
 }
 
-void MultibandDisplay::drawColumns (juce::Graphics& g)
+void MultibandDisplay::paintScene (juce::Graphics& g)
+{
+    drawBackdrop (g);
+    drawSpectrum (g);
+    drawCrossoverLines (g);
+}
+
+void MultibandDisplay::paintBackdrop (juce::Graphics& g, juce::Rectangle<float> w)
 {
     const auto& t = st::Theme::get();
-    const int nb = numBands();
+    const float header = w.getHeight() * 0.0626f, end = w.getHeight() * 0.942f;
+    juce::ColourGradient grad (t.displayTop, 0.0f, w.getY() + header, t.bg0.darker (0.12f), 0.0f, w.getY() + end, false);
+    grad.addColour (0.42, t.bg1);
+    grad.addColour (0.75, t.bg0);
+    g.setGradientFill (grad);
+    g.fillRect (w);
+}
 
-    for (int b = 0; b < nb; ++b)
+void MultibandDisplay::drawBackdrop (juce::Graphics& g)
+{
+    const float scale = juce::jmax (1.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
+    const int w = juce::roundToInt (plot.getWidth() * scale), h = juce::roundToInt (plot.getHeight() * scale);
+    if (backdrop.isNull() || backdrop.getWidth() != w || backdrop.getHeight() != h || std::abs (scale - backdropScale) > 0.01f)
     {
-        const auto i = (size_t) b;
-        const float sel = selectAmt[i].current, hov = hoverAmt[i].current;
-        if (sel + hov < 0.01f) continue;
-
-        const auto xr = getBandXRange (b);
-        auto col = juce::Rectangle<float> (xr.getStart(), plot.getY(), xr.getLength(), plot.getHeight());
-
-        // Red light pouring down from the top of the selected band
-        juce::ColourGradient grad (t.displayGlow.withAlpha (0.42f * sel + 0.10f * hov), 0.0f, plot.getY(),
-                                   t.displayGlow.withAlpha (0.0f), 0.0f, plot.getBottom(), false);
-        grad.addColour (0.55, t.displayGlow.withAlpha (0.22f * sel + 0.05f * hov));
-        g.setGradientFill (grad);
-        g.fillRect (col);
-
-        // Inner glow along the column edges (brighter at the top, fading downwards)
-        for (int side = 0; side < 2; ++side)
+        backdropScale = scale;
+        backdrop = juce::Image (juce::Image::ARGB, juce::jmax (1, w), juce::jmax (1, h), true);
         {
-            if ((side == 0 && b == 0) || (side == 1 && b == nb - 1)) continue;
-            const float x = side == 0 ? col.getX() : col.getRight() - 14.0f;
-            juce::ColourGradient edge (t.displayGlow.withAlpha (side == 0 ? 0.20f * sel : 0.0f), x, 0.0f,
-                                       t.displayGlow.withAlpha (side == 0 ? 0.0f : 0.20f * sel), x + 14.0f, 0.0f, false);
-            g.setGradientFill (edge);
-            g.fillRect (x, plot.getY(), 14.0f, plot.getHeight() * 0.7f);
+            juce::Graphics bg (backdrop);
+            bg.addTransform (juce::AffineTransform::scale (scale));
+            paintBackdrop (bg, plot.withHeight ((float) windowHeight));
         }
-
-        // Fine highlight across the very top of the column
-        juce::ColourGradient topLine (juce::Colours::white.withAlpha (0.0f), col.getX(), 0.0f, juce::Colours::white.withAlpha (0.0f), col.getRight(), 0.0f, false);
-        topLine.addColour (0.5, juce::Colours::white.withAlpha (0.10f * sel));
-        g.setGradientFill (topLine);
-        g.fillRect (col.getX(), plot.getY(), col.getWidth(), 1.0f);
+        // a trace of noise so the long, dark gradient shows no bands, and the fade at the lower edge
+        juce::Random rng (0x5717);
+        juce::Image::BitmapData bd (backdrop, juce::Image::BitmapData::readWrite);
+        for (int y = 0; y < bd.height; ++y)
+        {
+            const float a = juce::jlimit (0.0f, 1.0f, ((float) bd.height - ((float) y + 0.5f)) / (backdropFade * scale));
+            for (int x = 0; x < bd.width; ++x)
+            {
+                auto* p = reinterpret_cast<juce::PixelARGB*> (bd.getPixelPointer (x, y));
+                const float n = rng.nextFloat() + rng.nextFloat() - 0.5f;
+                auto v = [&] (juce::uint8 c) { return (juce::uint8) juce::jlimit (0, 255, (int) std::floor (((float) c + n) * a + 0.5f * (1.0f - a))); };
+                p->setARGB ((juce::uint8) juce::roundToInt (255.0f * a), v (p->getRed()), v (p->getGreen()), v (p->getBlue()));
+            }
+        }
     }
+    g.setOpacity (1.0f);
+    g.drawImage (backdrop, plot, juce::RectanglePlacement::stretchToFit);
 }
 
 void MultibandDisplay::drawSpectrum (juce::Graphics& g)
 {
     if (analyzerMode == AnalyzerMode::off) return;
     const auto& t = st::Theme::get();
-    auto area = plot.withTrimmedTop (48.0f);
-
-    if (analyzerMode == AnalyzerMode::preAndPost)
-    {
-        auto pre = preSpectrum.createPath (area, specMinDb, specMaxDb, minHz, maxHz, false);
-        g.setGradientFill (juce::ColourGradient (t.textDim.withAlpha (0.25f), 0.0f, area.getY(),
-                                                 t.textDim.withAlpha (0.0f), 0.0f, area.getBottom() - 10.0f, false));
-        g.strokePath (pre, juce::PathStrokeType (1.0f));
-    }
-
-    auto fill = postSpectrum.createPath (area, specMinDb, specMaxDb, minHz, maxHz, true);
-    g.setGradientFill (juce::ColourGradient (t.spectrum.withAlpha (0.07f), 0.0f, area.getY(),
-                                             t.spectrum.withAlpha (0.0f), 0.0f, area.getBottom(), false));
-    g.fillPath (fill);
-
-    // The line fades out towards the floor so silent regions never draw a flat line.
-    auto line = postSpectrum.createPath (area, specMinDb, specMaxDb, minHz, maxHz, false);
-    juce::ColourGradient lineGrad (t.spectrum.withAlpha (0.65f), 0.0f, area.getY(),
-                                   t.spectrum.withAlpha (0.0f), 0.0f, area.getBottom() - 4.0f, false);
-    lineGrad.addColour (0.7, t.spectrum.withAlpha (0.45f));
-    g.setGradientFill (lineGrad);
-    g.strokePath (line, juce::PathStrokeType (1.25f, juce::PathStrokeType::curved));
+    SpectrumRaster::Look look;
+    look.line = t.spectrum;
+    look.body = t.spectrum.interpolatedWith (t.bg1, 0.4f);
+    for (int b = 0; b < kMaxBands; ++b) look.bands[(size_t) b] = look::bandColour (b);
+    look.input = analyzerMode == AnalyzerMode::preAndPost;
+    raster.draw (g, spectrum, look);
 }
 
-void MultibandDisplay::drawCrossovers (juce::Graphics& g)
+void MultibandDisplay::drawCrossoverLines (juce::Graphics& g)
+{
+    for (int i = 0; i < numBands() - 1; ++i)
+    {
+        // fades in below the header and away downwards
+        const float a = 1.0f + 0.9f * xoverHover[(size_t) i].current;
+        const float x = xForHz (xoverPos[(size_t) i].current), top = plot.getY() + 43.0f, bottom = juce::jmax (handleBottom + 10.0f, top + 1.0f);
+        const auto white = juce::Colours::white;
+        juce::ColourGradient fade (white.withAlpha (0.0f), 0.0f, top, white.withAlpha (0.0f), 0.0f, bottom, false);
+        fade.addColour (0.15, white.withAlpha (0.34f * a));
+        fade.addColour (0.70, white.withAlpha (0.22f * a));
+        g.setGradientFill (fade);
+        g.fillRect (juce::Rectangle<float> (x - 0.5f, top, 1.0f, bottom - top));
+    }
+}
+
+juce::Colour MultibandDisplay::handleColour (int b) const
+{
+    const bool off = proc.apvts.getRawParameterValue (ids::band (b, "bypass"))->load() > 0.5f
+                  || proc.apvts.getRawParameterValue (ids::band (b, "mute"))->load() > 0.5f;
+    return off ? st::Theme::get().textFaint.withMultipliedAlpha (0.75f) : look::bandColour (b);
+}
+
+void MultibandDisplay::drawLevelLine (juce::Graphics& g)
 {
     const auto& t = st::Theme::get();
     const int nb = numBands();
+    juce::Path line;
+    line.preallocateSpace (1200);
+    line.startNewSubPath (plot.getX(), lineY (plot.getX()));
+    for (float x = plot.getX() + 3.0f; x < plot.getRight() + 3.0f; x += 3.0f) line.lineTo (x, lineY (x));
 
-    for (int i = 0; i < nb - 1; ++i)
+    // soft shadow just below
+    const auto below = juce::AffineTransform::translation (0.0f, 2.0f);
+    for (const auto& [width, alpha] : { std::pair { 8.5f, 0.10f }, std::pair { 6.0f, 0.13f }, std::pair { 3.6f, 0.18f } })
+    {
+        g.setColour (juce::Colours::black.withAlpha (alpha));
+        g.strokePath (line, juce::PathStrokeType (width, juce::PathStrokeType::curved), below);
+    }
+
+    // warm white, with a little of each band's colour around its handle
+    auto isOff = [this] (int b) { return handleColour (b) != look::bandColour (b); };
+    juce::ColourGradient ink (t.curve.withAlpha (isOff (0) ? 0.45f : 1.0f), plot.getX(), 0.0f, t.curve.withAlpha (isOff (nb - 1) ? 0.45f : 1.0f), plot.getRight(), 0.0f, false);
+    for (int b = 0; b < nb; ++b)
+    {
+        const bool off = isOff (b);
+        const float tint = 0.36f - 0.14f * selectAmt[(size_t) b].current;
+        ink.addColour (juce::jlimit (0.001, 0.999, (double) ((getBandCentreX (b) - plot.getX()) / plot.getWidth())),
+                       t.curve.interpolatedWith (handleColour (b).withAlpha (1.0f), tint).withAlpha (off ? 0.45f : 1.0f));
+    }
+    g.setGradientFill (ink);
+    g.strokePath (line, juce::PathStrokeType (1.6f, juce::PathStrokeType::curved));
+}
+
+void MultibandDisplay::drawGrips (juce::Graphics& g)
+{
+    const auto& t = st::Theme::get();
+    for (int i = 0; i < numBands() - 1; ++i)
     {
         const float a = xoverHover[(size_t) i].current;
-        const auto grip = gripBounds (i);
-        const float x = grip.getCentreX();
+        const auto c = gripBounds (i).getCentre();
+        const auto grip = juce::Rectangle<float> (19.5f, 21.0f).withCentre (c);
 
-        // dashed divider
-        juce::Path line;
-        line.startNewSubPath (x, plot.getY() + 46.0f);
-        line.lineTo (x, handleBottom + 18.0f);
-        juce::Path dashed;
-        const float dashes[] = { 4.0f, 4.0f };
-        juce::PathStrokeType (1.0f).createDashedStroke (dashed, line, dashes, 2);
-        {
-            const float top = plot.getY() + 46.0f, bottom = handleBottom + 18.0f;
-            const float alpha = 0.34f + 0.4f * a;
-            juce::ColourGradient fade (juce::Colours::white.withAlpha (0.0f), x, top, juce::Colours::white.withAlpha (0.0f), x, bottom, false);
-            fade.addColour (0.12, juce::Colours::white.withAlpha (alpha));
-            fade.addColour (0.75, juce::Colours::white.withAlpha (alpha));
-            g.setGradientFill (fade);
-            g.fillPath (dashed);
-        }
-
-        // grip button with a little "tent" glyph
-        g.setColour (juce::Colours::black.withAlpha (0.45f));
-        g.fillRoundedRectangle (grip.translated (0.0f, 1.5f), 4.0f);
-        g.setColour (juce::Colour (0xff3b3238).withAlpha (0.92f).brighter (0.25f * a));
-        g.fillRoundedRectangle (grip, 4.0f);
-        g.setColour (juce::Colours::white.withAlpha (0.12f));
-        g.drawRoundedRectangle (grip.reduced (0.5f), 4.0f, 1.0f);
+        st::paint::softShadow (g, grip.translated (0.0f, 1.5f), 6.4f, 4.0f, 0.4f);
+        g.setColour (t.bg2.interpolatedWith (t.bg4, 0.6f * a));
+        g.fillRoundedRectangle (grip, 6.4f);
+        g.setColour (juce::Colours::white.withAlpha (0.2f + 0.2f * a));
+        g.drawRoundedRectangle (grip.reduced (0.4f), 6.0f, 0.8f);
 
         juce::Path tent;
-        const auto c = grip.getCentre();
-        tent.startNewSubPath (c.x - 7.0f, c.y + 6.0f);
-        tent.quadraticTo (c.x - 3.0f, c.y + 5.0f, c.x, c.y - 7.0f);
-        tent.quadraticTo (c.x + 3.0f, c.y + 5.0f, c.x + 7.0f, c.y + 6.0f);
-        tent.startNewSubPath (c.x - 8.0f, c.y - 7.0f);
-        tent.lineTo (c.x + 8.0f, c.y - 7.0f);
-        g.setColour (juce::Colours::white.withAlpha (0.75f + 0.25f * a));
-        g.strokePath (tent, juce::PathStrokeType (1.3f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        tent.startNewSubPath (c.x - 4.8f, c.y - 4.0f);
+        tent.lineTo (c.x + 4.8f, c.y - 4.0f);
+        for (float s : { -1.0f, 1.0f })
+        {
+            tent.startNewSubPath (c.x, c.y - 4.0f);
+            tent.cubicTo (c.x, c.y + 0.8f, c.x + s * 2.0f, c.y + 3.2f, c.x + s * 4.4f, c.y + 4.8f);
+        }
+        g.setColour (t.textDim.interpolatedWith (t.text, 0.35f + 0.65f * a));
+        g.strokePath (tent, juce::PathStrokeType (1.15f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
         if (a > 0.02f)
         {
-            auto txt = st::params::formatHz (crossover (i));
+            const auto txt = st::params::formatHz (crossover (i));
             g.setFont (st::fonts::semibold (11.5f));
             const float w = st::fonts::stringWidth (g.getCurrentFont(), txt) + 16.0f;
-            auto bubble = juce::Rectangle<float> (w, 20.0f).withCentre ({ x, grip.getY() - 18.0f });
-            g.setColour (juce::Colour (0xff1a1416).withAlpha (0.9f * a));
-            g.fillRoundedRectangle (bubble, 4.0f);
+            const auto bubble = juce::Rectangle<float> (w, 20.0f).withCentre ({ juce::jlimit (w * 0.5f + 4.0f, plot.getRight() - w * 0.5f - 4.0f, c.x), grip.getY() - 18.0f });
+            g.setColour (t.bg1.withAlpha (0.92f * a));
+            g.fillRoundedRectangle (bubble, 6.0f);
+            g.setColour (juce::Colours::white.withAlpha (0.12f * a));
+            g.drawRoundedRectangle (bubble.reduced (0.4f), 6.0f, 0.8f);
             g.setColour (t.text.withAlpha (a));
             g.drawText (txt, bubble, juce::Justification::centred, false);
         }
@@ -339,54 +376,45 @@ void MultibandDisplay::drawHandles (juce::Graphics& g)
     {
         const auto i = (size_t) b;
         const float sel = selectAmt[i].current, hov = hoverAmt[i].current;
-        const auto xr = getBandXRange (b);
-        const float y = handleY[i].current;
-
+        const auto centre = handleBounds (b).getCentre();
         const bool bypassed = proc.apvts.getRawParameterValue (ids::band (b, "bypass"))->load() > 0.5f;
         const bool muted = proc.apvts.getRawParameterValue (ids::band (b, "mute"))->load() > 0.5f;
+        const bool dragging = drag.index == b && (drag.target == Target::handle || drag.target == Target::bandBody);
+        const auto colour = handleColour (b);
 
-        // Level line across the band
+        // the pill: outlined, filled while selected; it slims down when its band gets very narrow
+        const float room = getBandXRange (b).getLength();
+        const auto pill = juce::Rectangle<float> (juce::jlimit (24.0f, 48.0f, room - 16.0f), 17.6f).withCentre (centre);
+        const float r = pill.getHeight() * 0.5f;
+        st::paint::softShadow (g, pill.translated (0.0f, 2.0f), r, 5.0f, 0.5f);
+        g.setColour (t.bg1.interpolatedWith (t.bg2, 0.6f));
+        g.fillRoundedRectangle (pill, r);
+        g.setColour (colour.withMultipliedAlpha (juce::jmin (0.5f, 0.28f * sel + 0.10f * hov + (dragging ? 0.10f : 0.0f))));
+        g.fillRoundedRectangle (pill, r);
+        g.setColour (colour.withMultipliedAlpha (juce::jmin (1.0f, 0.6f + 0.4f * sel + 0.25f * hov)));
+        g.drawRoundedRectangle (pill, r, 1.1f + 0.35f * sel);
+        const float dash = juce::jmin (8.0f, pill.getWidth() * 0.22f);
+        g.setColour (bypassed || muted ? colour : colour.interpolatedWith (t.curve, sel));
+        g.fillRoundedRectangle (juce::Rectangle<float> (dash * 2.0f + 1.6f, 1.6f).withCentre (centre), 0.8f);
+
+        // the style's name, or the value while dragging; a name with no room waits until its band is selected or pointed at
+        const auto name = juce::String (getStyleInfo ((int) proc.apvts.getRawParameterValue (ids::band (b, "style"))->load()).name);
+        const auto txt = dragging ? proc.bandParam (b, "level").getCurrentValueAsText() : name;
+        g.setFont (sel > 0.5f || dragging ? st::fonts::semibold (12.0f) : st::fonts::medium (12.0f));
+        const bool fits = st::fonts::stringWidth (g.getCurrentFont(), name) < room - 6.0f;
+        const float alpha = fits || dragging ? 1.0f : juce::jmax (sel, hov);
+        if (alpha > 0.02f)
         {
-            const float a = (bypassed || muted ? 0.10f : 0.22f) + 0.22f * sel + 0.10f * hov;
-            const bool openLeft = b == 0, openRight = b == nb - 1;   // outer bands fade into the window edge
-            juce::ColourGradient line (juce::Colours::white.withAlpha (openLeft ? 0.0f : a * 0.25f), xr.getStart(), y,
-                                       juce::Colours::white.withAlpha (openRight ? 0.0f : a * 0.25f), xr.getEnd(), y, false);
-            line.addColour (0.18, juce::Colours::white.withAlpha (a));
-            line.addColour (0.82, juce::Colours::white.withAlpha (a));
-            g.setGradientFill (line);
-            g.fillRect (xr.getStart() + 1.0f, y - 0.5f, xr.getLength() - 2.0f, 1.0f);
-        }
-
-        // Tint below the line in the selected band (subtle lift)
-        if (sel > 0.01f)
-        {
-            g.setGradientFill (juce::ColourGradient (t.displayGlow.withAlpha (0.18f * sel), 0.0f, y,
-                                                     t.displayGlow.withAlpha (0.0f), 0.0f, y + 120.0f, false));
-            g.fillRect (xr.getStart() + 1.0f, y, xr.getLength() - 2.0f, 120.0f);
-        }
-
-        auto hb = handleBounds (b);
-        const bool active = drag.index == b && drag.target == Target::handle;
-        st::paint::pillHandle (g, hb, hov > 0.5f, active);
-
-        // Small caption under the handle: style name, or value while dragging
-        const bool showValue = active || (drag.index == b && drag.target == Target::bandBody);
-        const float captionAlpha = juce::jmax (sel * 0.8f, hov, showValue ? 1.0f : 0.0f);
-        if (captionAlpha > 0.02f)
-        {
-            const int style = (int) proc.apvts.getRawParameterValue (ids::band (b, "style"))->load();
-            const auto txt = showValue ? "Level " + proc.bandParam (b, "level").getCurrentValueAsText()
-                                       : juce::String (getStyleInfo (style).name);
-            g.setFont (st::fonts::medium (11.0f));
-            g.setColour (t.text.withAlpha (0.75f * captionAlpha));
-            g.drawText (txt, hb.withSizeKeepingCentre (180.0f, 16.0f).translated (0.0f, 22.0f), juce::Justification::centred, false);
+            const auto ink = t.textFaint.interpolatedWith (t.text.withAlpha (0.92f), juce::jmax (sel, 0.7f * hov, dragging ? 1.0f : 0.0f));
+            g.setColour (ink.withMultipliedAlpha (alpha));
+            g.drawText (txt, juce::Rectangle<float> (180.0f, 16.0f).withCentre (centre.translated (0.0f, 20.5f)), juce::Justification::centred, false);
         }
 
         if (bypassed || muted)
         {
-            g.setFont (st::fonts::caption (9.0f));
+            g.setFont (st::fonts::medium (11.0f));
             g.setColour (t.textFaint);
-            g.drawText (bypassed ? "OFF" : "MUTED", hb.withSizeKeepingCentre (80.0f, 14.0f).translated (0.0f, -22.0f), juce::Justification::centred, false);
+            g.drawText (bypassed ? "Off" : "Muted", juce::Rectangle<float> (80.0f, 14.0f).withCentre (centre.translated (0.0f, -19.0f)), juce::Justification::centred, false);
         }
     }
 }
