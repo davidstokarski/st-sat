@@ -421,7 +421,7 @@ void MultibandDisplay::drawHandles (juce::Graphics& g)
 
 void MultibandDisplay::drawModDots (juce::Graphics& g)
 {
-    // One dot per routed modulation source, along the top of the band it affects (Saturn-style).
+    // One dot per routed modulation source, along the top of the band it affects.
     const int nb = numBands();
     const auto routings = proc.modMatrix.getRoutings();
 
