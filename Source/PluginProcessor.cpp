@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "ui/Look.h"
 #include "ui/Strip.h"
 #include "FactoryPresets.h"
 
@@ -16,6 +17,7 @@ StSatProcessor::StSatProcessor()
                      createParameterLayout (getModConfig())),
       modMatrix (apvts, getModConfig())
 {
+    look::applyTheme();
     for (auto& id : getModulatableParameterIds())
         targetIndex[id] = modMatrix.addTarget (id);
 
