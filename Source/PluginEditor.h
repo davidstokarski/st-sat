@@ -17,7 +17,9 @@ private:
 
     stsat::MultibandDisplay display;
     st::FrostPane glass;                       // the pane the band controls lie on
-    juce::Image backdropCopy;                  // small copy of the background for the frost
+    juce::Image windowBackdrop;                // the display's backdrop over the whole window, at the window's pixel scale
+    float windowBackdropScale = 0.0f;
+    struct HeaderStrip : public juce::Component { void paint (juce::Graphics&) override; } headerStrip;   // darker strip behind the header
     std::unique_ptr<stsat::FloatingBandPanel> bandPanel, outgoingPanel;
     std::unique_ptr<juce::Component> popover;
     enum class PopoverKind { none, dynamics, space };
@@ -33,7 +35,6 @@ private:
 
     void layout (juce::Rectangle<int> body) override;
     void paintBackground (juce::Graphics&, juce::Rectangle<int>) override;
-    void paintFrostBackdrop (juce::Graphics&, juce::Rectangle<int>);
 
     void selectBand (int b, bool animate = true, bool force = false);
     void togglePopover (PopoverKind);

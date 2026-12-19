@@ -6,7 +6,7 @@ StSatEditor::StSatEditor (StSatProcessor& p)
     : EditorBase (p, designWidth, designHeight),
       proc (p),
       display (p),
-      glass (display, [this] (juce::Graphics& g, juce::Rectangle<int> area) { paintFrostBackdrop (g, area); }),
+      glass (display, [this] (juce::Graphics& g, juce::Rectangle<int>) { paintBackground (g, { 0, 0, designWidth, designHeight }); }),
       footer (p)
 {
     header.setProductName ("Sat");
@@ -15,7 +15,11 @@ StSatEditor::StSatEditor (StSatProcessor& p)
 
     auto& content = getContent();
     content.addAndMakeVisible (display);
+    headerStrip.setInterceptsMouseClicks (false, false);
+    headerStrip.setBufferedToImage (true);
+    content.addAndMakeVisible (headerStrip);
     glass.setRadius (FloatingBandPanel::radius);
+    glass.setBehindPainter ([this] (juce::Graphics& g) { display.paintScene (g); });
     content.addAndMakeVisible (glass);
     content.addAndMakeVisible (footer);
     footer.setBufferedToImage (true);
@@ -212,32 +216,41 @@ void StSatEditor::toggleMultiView()
 
 void StSatEditor::paintBackground (juce::Graphics& g, juce::Rectangle<int> area)
 {
-    EditorBase::paintBackground (g, area);
-    // a slightly darker strip behind the header, with a faint hairline under it
-    const auto& t = st::Theme::get();
-    const float w = (float) area.getWidth(), h = (float) EditorBase::headerHeight;
-    g.setColour (t.bg0.withAlpha (0.55f));
-    g.fillRect (0.0f, 0.0f, w, h);
-    st::paint::fadedLine (g, { 0.0f, h - 0.5f }, { w, h - 0.5f }, juce::Colours::white.withAlpha (0.06f), 1.0f, 0.05f);
+    // The display's own backdrop, over the whole window, so the two match where the display fades out. It sits behind
+    // everything that animates: drawn once per pixel scale, then only copied.
+    const float scale = juce::jmax (1.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
+    if (windowBackdrop.isNull() || std::abs (scale - windowBackdropScale) > 0.01f)
+    {
+        windowBackdropScale = scale;
+        windowBackdrop = juce::Image (juce::Image::RGB, juce::roundToInt (designWidth * scale), juce::roundToInt (designHeight * scale), false);
+        {
+            juce::Graphics bg (windowBackdrop);
+            bg.addTransform (juce::AffineTransform::scale (scale));
+            MultibandDisplay::paintBackdrop (bg, { 0.0f, 0.0f, (float) designWidth, (float) designHeight });
+        }
+        // a trace of noise, as in the display, so the long dark gradient shows no bands
+        juce::Random rng (0x5717);
+        juce::Image::BitmapData bd (windowBackdrop, juce::Image::BitmapData::readWrite);
+        for (int y = 0; y < bd.height; ++y)
+            for (int x = 0; x < bd.width; ++x)
+            {
+                auto* p = bd.getPixelPointer (x, y);
+                const float n = rng.nextFloat() + rng.nextFloat() - 0.5f;
+                for (int c = 0; c < 3; ++c) p[c] = (juce::uint8) juce::jlimit (0, 255, (int) std::floor ((float) p[c] + n));
+            }
+    }
+    g.setOpacity (1.0f);
+    g.drawImage (windowBackdrop, area.toFloat(), juce::RectanglePlacement::stretchToFit);
 }
 
-void StSatEditor::paintFrostBackdrop (juce::Graphics& g, juce::Rectangle<int>)
+void StSatEditor::HeaderStrip::paint (juce::Graphics& g)
 {
-    // The background is cached per pixel scale, so painting it at the frost's small scale would rebuild that cache
-    // every frame. The frost only needs a blurry copy: keep our own, at half size.
-    if (backdropCopy.isNull())
-    {
-        backdropCopy = juce::Image (juce::Image::RGB, designWidth / 2, designHeight / 2, true, juce::SoftwareImageType());
-        juce::Graphics bg (backdropCopy);
-        bg.addTransform (juce::AffineTransform::scale (0.5f));
-        const auto& t = st::Theme::get();
-        juce::ColourGradient grad (t.displayTop, 0.0f, 0.0f, t.bg0, 0.0f, (float) designHeight, false);
-        grad.addColour (0.45, t.displayTop.interpolatedWith (t.bg0, 0.55f));
-        grad.addColour (0.75, t.bg1);
-        bg.setGradientFill (grad);
-        bg.fillAll();
-    }
-    g.drawImageTransformed (backdropCopy, juce::AffineTransform::scale (2.0f));
+    const auto& t = st::Theme::get();
+    const auto r = getLocalBounds().toFloat();
+    g.setGradientFill (juce::ColourGradient (t.bg2, 0.0f, 0.0f, t.bg1, 0.0f, r.getBottom(), false));
+    g.fillRect (r);
+    g.setColour (juce::Colours::white.withAlpha (0.09f));
+    g.fillRect (r.withTop (r.getBottom() - 0.8f));
 }
 
 void StSatEditor::layout (juce::Rectangle<int>)
@@ -245,6 +258,7 @@ void StSatEditor::layout (juce::Rectangle<int>)
     auto all = getContent().getLocalBounds();
     display.setBounds (all.withHeight (displayHeight));
     if (multiView != nullptr) multiView->setBounds (all);
+    headerStrip.setBounds (all.withHeight (headerHeight));
     footer.setBounds (all.removeFromBottom (footerHeight));
     if (modStrip != nullptr)
         modStrip->setBounds (0, modStripY, designWidth, st::ModulationStrip::preferredHeight);
