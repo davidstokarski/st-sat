@@ -118,6 +118,12 @@ float StSatProcessor::value (const MRef& r) const noexcept
 void StSatProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     prepareShell (sampleRate);
+    for (auto* tap : { &displayTaps.in, &displayTaps.out })
+        for (auto& s : *tap)
+        {
+            s.prepare (sampleRate);
+            s.setActive (false);   // the display reads the history, not the FIFO
+        }
 
     const int channels = juce::jmax (1, getTotalNumOutputChannels());
     engine.prepare (sampleRate, kChunk, channels);
@@ -149,6 +155,14 @@ void StSatProcessor::updateEngineSettings() noexcept
     for (int i = 0; i < kMaxCrossovers; ++i)
         g.crossovers[(size_t) i] = value (crossovers[(size_t) i]);
     engine.setGlobal (g);
+
+    auto& tap = displayTaps;
+    constexpr auto relaxed = std::memory_order_relaxed;
+    tap.numBands.store (g.numBands, relaxed);
+    tap.inGainDb.store (g.inputGainDb, relaxed);
+    tap.outGainDb.store (g.outputGainDb, relaxed);
+    tap.mix.store (g.mix, relaxed);
+    tap.outPan.store (g.outputPan, relaxed);
 
     bool anySolo = false;
     for (int b = 0; b < g.numBands; ++b)
@@ -193,6 +207,23 @@ void StSatProcessor::updateEngineSettings() noexcept
         s.space.duckSource = r.spDuckSrc.getInt();
         s.space.duckReleaseMs = value (r.spDuckRel);
         engine.setBand (b, s);
+
+        auto& tb = tap.bands[(size_t) b];
+        tb.levelDb.store (s.levelDb, relaxed);
+        tb.pan.store (s.pan, relaxed);
+        tb.audible.store (s.audible, relaxed);
+        tb.mix.store (s.mix, relaxed);
+        for (size_t k = 0; k < 4; ++k) tb.toneDb[k].store (s.toneDb[k], relaxed);
+        tb.bypass.store (s.bypass, relaxed);
+    }
+}
+
+void StSatProcessor::pushTap (std::array<st::AnalyzerSource, 2>& tap, const juce::AudioBuffer<float>& b, int channels, int numSamples) noexcept
+{
+    for (int c = 0; c < 2; ++c)
+    {
+        const float* x = b.getReadPointer (juce::jmin (c, channels - 1));
+        tap[(size_t) c].push (&x, 1, numSamples);
     }
 }
 
@@ -215,6 +246,8 @@ void StSatProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
 
     inputMeter.push (buffer, total);
     preAnalyzer.push (buffer, total);
+    const bool tapping = displayTaps.active.load (std::memory_order_relaxed) && channels > 0;   // once: both taps get this block or neither
+    if (tapping) pushTap (displayTaps.in, buffer, channels, total);
 
     for (int start = 0; start < total; start += kChunk)
     {
@@ -242,6 +275,7 @@ void StSatProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
 
     outputMeter.push (buffer, total);
     postAnalyzer.push (buffer, total);
+    if (tapping) pushTap (displayTaps.out, buffer, channels, total);
 }
 
 //==============================================================================

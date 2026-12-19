@@ -38,6 +38,27 @@ public:
 
     void stateRestored() override;
 
+    /** What the band display needs to show the harmonics honestly (read by stsat::HarmonicsAnalyzer): input and output
+        per channel, sample-aligned with each other (both get every block in full; the output lags by the plug-in's
+        latency), and the gains the audio path applies on purpose, as last sent to the engine (modulation, mute and solo
+        included). Only fed while `active`, that is while a display with a running analyser exists. */
+    struct DisplayTaps
+    {
+        std::atomic<bool> active { false };
+        std::array<st::AnalyzerSource, 2> in, out;   // left, right (only their history is written)
+
+        struct Band
+        {
+            std::atomic<float> levelDb { 0.0f }, pan { 0.0f }, audible { 1.0f }, mix { 1.0f };
+            std::array<std::atomic<float>, 4> toneDb {};
+            std::atomic<bool> bypass { false };
+        };
+        std::array<Band, stsat::kMaxBands> bands;
+        std::atomic<float> inGainDb { 0.0f }, outGainDb { 0.0f }, mix { 1.0f }, outPan { 0.0f };
+        std::atomic<int> numBands { 1 };
+    };
+    DisplayTaps displayTaps;
+
     /** Applies a pending oversampling change now (normally done asynchronously on the message thread). */
     void applyQualityChange();
 
@@ -71,6 +92,7 @@ private:
     float value (const MRef&) const noexcept;
     void bind (MRef&, const juce::String& id);
     void updateEngineSettings() noexcept;
+    void pushTap (std::array<st::AnalyzerSource, 2>&, const juce::AudioBuffer<float>&, int channels, int numSamples) noexcept;
 
     void copyBand (int from, int to);
     /** Re-targets modulation routings after bands were shifted. mapBand(old) returns the new band index or -1 to drop. */

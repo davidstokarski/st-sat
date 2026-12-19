@@ -1,12 +1,12 @@
 #pragma once
-#include "../PluginProcessor.h"
+#include "SpectrumRaster.h"
 
 namespace stsat
 {
 
-/** Full-window band display (Saturn-style): warm spectrum line, dashed crossover lines with grip
-    buttons, a level line + pill handle per band (drag = Drive), red-lit selected band column and
-    modulation dots. Everything eases (selection glow, hover, handle motion). */
+/** Full-window band display: one smooth level line across the window with a pill handle per band (drag = Level),
+    crossover lines with grip buttons, modulation dots, and behind them the analyser: the output in light grey and, glowing above
+    it in the bands' colours, what the saturation adds. Everything eases (selection, hover, handle motion). */
 class MultibandDisplay : public juce::Component
 {
 public:
@@ -17,6 +17,8 @@ public:
     void setSelectedBand (int b) { selected = b; }
     int getSelectedBand() const noexcept { return selected; }
 
+    /** off: no analyser. post: the output, with what the saturation adds in colour. preAndPost: the same plus a faint line for
+        the input. (Saved with the session as 0 / 1 / 2.) */
     enum class AnalyzerMode { off, post, preAndPost };
     void setAnalyzerMode (AnalyzerMode m);
 
@@ -26,6 +28,12 @@ public:
     float getBandCentreX (int band) const;
     juce::Range<float> getBandXRange (int band) const;
     std::function<void (double dt)> onFrame;
+
+    /** What lies behind the handles: backdrop, analyser and crossover lines (for a glass panel that blurs its background). */
+    void paintScene (juce::Graphics&);
+    /** The graphite backdrop of the whole window. The display paints its own part of it and blends into whatever is below;
+        an editor can fill its background with this so both match exactly. */
+    static void paintBackdrop (juce::Graphics&, juce::Rectangle<float> window);
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -39,7 +47,10 @@ public:
 
 private:
     StSatProcessor& proc;
-    st::SpectrumAnalyzer preSpectrum, postSpectrum;
+    HarmonicsAnalyzer spectrum;
+    SpectrumRaster raster;
+    juce::Image backdrop;
+    float backdropScale = 0.0f;
     AnalyzerMode analyzerMode = AnalyzerMode::post;
     int selected = 0;
     juce::Rectangle<float> plot;
@@ -74,9 +85,16 @@ private:
     Hit hitTestAt (juce::Point<float>) const;
     void frame (double dt);
 
-    void drawColumns (juce::Graphics&);
+    /** Half the width over which the level line passes from one band's level to the next at crossover i. */
+    float easeWidth (int i) const;
+    float lineY (float x) const;
+    juce::Colour handleColour (int b) const;
+
+    void drawBackdrop (juce::Graphics&);
     void drawSpectrum (juce::Graphics&);
-    void drawCrossovers (juce::Graphics&);
+    void drawCrossoverLines (juce::Graphics&);
+    void drawLevelLine (juce::Graphics&);
+    void drawGrips (juce::Graphics&);
     void drawHandles (juce::Graphics&);
     void drawModDots (juce::Graphics&);
 };
