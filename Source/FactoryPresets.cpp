@@ -47,7 +47,7 @@ namespace
             return band (b, "tone_high", amount * 0.08f);
         }
 
-        /** OTT-style up/down settings for a band. */
+        /** Upward + downward dynamics settings for a band. */
         P& dynamics (int b, float upT, float upR, float downT, float downR, float att, float rel)
         {
             band (b, "dyn_up_thresh", upT);
