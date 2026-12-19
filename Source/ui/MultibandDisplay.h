@@ -14,6 +14,8 @@ public:
     ~MultibandDisplay() override;
 
     std::function<void (int band)> onBandSelected;
+    /** Double-click on a band's handle: its level wants to be typed. */
+    std::function<void (int band)> onTypeLevel;
     void setSelectedBand (int b) { selected = b; }
     int getSelectedBand() const noexcept { return selected; }
 

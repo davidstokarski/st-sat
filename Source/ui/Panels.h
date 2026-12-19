@@ -23,6 +23,8 @@ public:
     std::function<void()> onDynamicsDetail;
     std::function<void()> onSpaceDetail;
     juce::Point<int> getSpaceAnchor() const;
+    /** Opens the text field for the band's gain (the ring of the big knob). */
+    void typeLevel() { drive->showRimTextEntry(); }
     std::function<void()> onRemoveBand;
     juce::Point<int> getDynamicsAnchor() const;   // local, top-centre of the dynamics knob
 

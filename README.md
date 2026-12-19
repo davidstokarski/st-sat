@@ -80,7 +80,8 @@ version in `CMakeLists.txt` (bump `project(... VERSION x.y.z)` first for a new r
   modulation depth. Spread / Pan works the same way: spread in the middle, pan on the ring.
 - Tone is one curve with four points: drag a point up or down.
 - `•••` next to Dynamics or Space opens their detail panels.
-- Alt-click or double-click resets a knob; cmd-click types a value; shift-drag for fine control.
+- Double-click a knob, a band's handle or a footer value to type it; Cmd-click (Ctrl-click on Windows) or Alt-click resets it;
+  Shift-drag is fine control.
 
 ## Contributing
 

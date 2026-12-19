@@ -486,6 +486,15 @@ void MultibandDisplay::mouseDown (const juce::MouseEvent& e)
     if (e.mods.isPopupMenu()) { drag = {}; return; }
 
     proc.undoManager.beginNewTransaction ("Band level");
+    if (drag.target == Target::handle && (e.mods.isCommandDown() || e.mods.isAltDown()))   // like the knobs
+    {
+        auto& p = proc.bandParam (drag.index, "level");
+        p.beginChangeGesture();
+        p.setValueNotifyingHost (p.getDefaultValue());
+        p.endChangeGesture();
+        drag = {};
+        return;
+    }
     dragParam = &proc.bandParam (drag.index, "level");
     dragStartValue = dragParam->convertFrom0to1 (dragParam->getValue());
     dragParam->beginChangeGesture();
@@ -527,10 +536,7 @@ void MultibandDisplay::mouseDoubleClick (const juce::MouseEvent& e)
 
     if (h.target == Target::handle)
     {
-        auto& p = proc.bandParam (h.index, "level");
-        p.beginChangeGesture();
-        p.setValueNotifyingHost (p.getDefaultValue());
-        p.endChangeGesture();
+        if (onTypeLevel && ! e.mods.isAnyModifierKeyDown()) onTypeLevel (h.index);
         return;
     }
 

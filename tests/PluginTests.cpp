@@ -3,6 +3,7 @@
 #include "PluginEditor.h"
 #include "ui/Strip.h"
 #include <st_shell/testing/st_test_app.h>
+#include <st_shell/testing/st_gestures.h>
 
 namespace
 {
@@ -178,6 +179,14 @@ static int runTests()
         const auto ms = juce::Time::getMillisecondCounterHiRes() - t0;
         const double audioMs = blocks * 512 / 48.0;
         std::cout << "CPU (6 bands, 4x, dynamics on): " << juce::String (100.0 * ms / audioMs, 1) << "% of one core\n";
+    }
+
+    // ---- double-click types, Cmd-click resets, on every control that holds a number
+    {
+        std::unique_ptr<juce::AudioProcessorEditor> gestureEditor (p.createEditor());
+        gestureEditor->setSize (StSatEditor::designWidth, StSatEditor::designHeight);
+        const int tried = st::testing::checkGestures (*gestureEditor, [] (bool ok, const juce::String& what) { if (! ok) check (false, what); });
+        check (tried > 9, "gestures: " + juce::String (tried) + " knobs and values type on double-click and reset on Cmd-click");
     }
 
     // ---- Multiview: ST Sat's own module, editable; a second instance on the same track joins the row

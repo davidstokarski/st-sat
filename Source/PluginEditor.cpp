@@ -28,6 +28,7 @@ StSatEditor::StSatEditor (StSatProcessor& p)
 
     display.setHandleRange (104.0f, (float) panelY - 38.0f);   // the style name below a handle stays clear of the glass
     display.onBandSelected = [this] (int b) { selectBand (b); };
+    display.onTypeLevel = [this] (int b) { selectBand (b); bandPanel->typeLevel(); };
     display.onFrame = [this] (double dt) { animate (dt); };
 
     footer.onAnalyzerModeChanged = [this] (int m)
