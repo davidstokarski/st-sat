@@ -91,6 +91,8 @@ struct Snapshotter : juce::Timer
 };
 }
 
+int runStateCompat (int& numChecks);   // StateCompat.cpp
+
 static int runTests()
 {
     juce::ScopedJuceInitialiser_GUI gui;
@@ -223,6 +225,12 @@ static int runTests()
         p.updateTrackProperties ({});
     }
 
+    // ---- Sessions, presets and automation of released versions
+    {
+        int checks = 0;
+        failures += runStateCompat (checks);
+    }
+
     std::cout << (failures == 0 ? "ALL PASSED" : juce::String (failures) + " FAILURES") << "\n";
     return failures == 0 ? 0 : 1;
 }
@@ -331,6 +339,12 @@ int main (int argc, char** argv)
         snapshotDir = juce::File (args[args.indexOf ("--snapshot") + 1]);
         juce::JUCEApplicationBase::createInstance = &createSnapshotApp;
         return juce::JUCEApplicationBase::main (argc, (const char**) argv);
+    }
+    if (args.contains ("--state-compat"))
+    {
+        juce::ScopedJuceInitialiser_GUI gui;
+        int checks = 0;
+        return runStateCompat (checks) == 0 ? 0 : 1;
     }
     return runTests();
 }
