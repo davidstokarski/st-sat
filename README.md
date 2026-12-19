@@ -1,6 +1,6 @@
 # ST Sat
 
-Multiband saturation with upward + downward dynamics and per-band reverb. VST3 and AU for macOS (Apple Silicon + Intel).
+Multiband saturation with upward + downward dynamics and per-band reverb. VST3 and AU for macOS (Apple Silicon + Intel), VST3 for Windows.
 Built on [st-shell](https://github.com/davidstokarski/st-shell).
 
 ![ST Sat](docs/screenshot.png)
@@ -8,9 +8,10 @@ Built on [st-shell](https://github.com/davidstokarski/st-shell).
 ## Download
 
 **[⬇ Download ST Sat for macOS (VST3 + AU)](https://github.com/davidstokarski/st-sat/releases/latest/download/ST-Sat-macOS.zip)**
+· **[⬇ Download ST Sat for Windows (VST3)](https://github.com/davidstokarski/st-sat/releases/latest/download/ST-Sat-Windows.zip)**
 — or pick a version on the [Releases page](https://github.com/davidstokarski/st-sat/releases).
 
-The zip contains `ST Sat.vst3` and `ST Sat.component`:
+On macOS the zip contains `ST Sat.vst3` and `ST Sat.component`:
 
 1. Copy `ST Sat.vst3` to `~/Library/Audio/Plug-Ins/VST3/`
 2. Copy `ST Sat.component` to `~/Library/Audio/Plug-Ins/Components/`
@@ -19,6 +20,9 @@ The zip contains `ST Sat.vst3` and `ST Sat.component`:
    xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/"ST Sat.vst3" ~/Library/Audio/Plug-Ins/Components/"ST Sat.component"
    ```
 4. Restart your DAW.
+
+On Windows (64-bit, VST3), extract the zip and run `Install.cmd`, or copy `ST Sat.vst3` to
+`C:\Program Files\Common Files\VST3\`. The builds aren't code-signed yet: if Windows warns you, choose More info, then Run anyway.
 
 (The repository is private, so the link works when you're signed in to GitHub with access.)
 

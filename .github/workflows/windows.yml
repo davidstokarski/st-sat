@@ -1,0 +1,78 @@
+# Builds, tests and packages the Windows VST3. Download: the run's "windows-vst3" artifact.
+# What it runs: st-shell/scripts/build-windows.ps1 (unit tests, editor snapshots, a DAW-style host test, pluginval).
+name: Windows
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  vst3:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: st-sat
+      - name: Find the matching st-shell branch
+        id: shell
+        shell: bash
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          if git ls-remote --exit-code --heads https://github.com/davidstokarski/st-shell.git "refs/heads/$BRANCH" > /dev/null; then
+            echo "ref=$BRANCH" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=main" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v7
+        with:
+          repository: davidstokarski/st-shell
+          ref: ${{ steps.shell.outputs.ref }}
+          path: st-shell
+      - name: Build, test and package
+        shell: pwsh
+        run: ./st-shell/scripts/build-windows.ps1 -Plugin st-sat -Tests StSatDspTests,StSatPluginTests
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-vst3
+          path: st-sat/dist/*.zip
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: test-results
+          path: st-sat/dist/test-results
+      - uses: actions/upload-artifact@v7
+        with:
+          name: test-tools
+          path: st-sat/dist/test-tools
+
+  # Windows 11 on Arm runs our Intel plug-ins translated. That's also what a Windows VM on an Apple silicon Mac is.
+  arm:
+    needs: vst3
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v8
+      - name: Install with Install.cmd's copy step, then host the plug-in
+        shell: pwsh
+        run: |
+          Expand-Archive (Get-Item windows-vst3/*.zip) package
+          $folder = Get-Item "package/ST Sat *"
+          # Already administrator here. "pause" reads the empty line.
+          "" | cmd /c "`"$($folder.FullName)\Install.cmd`""
+          $vst3 = "$env:CommonProgramFiles\VST3\ST Sat.vst3"
+          if (-not (Test-Path $vst3)) { throw "Install.cmd did not install the plug-in" }
+          & test-tools/StVst3HostTests.exe --snapshots arm-results --allow-covered $vst3
+          if ($LASTEXITCODE -ne 0) { throw "host test failed ($LASTEXITCODE)" }
+          $p = Start-Process test-tools/pluginval.exe -PassThru -Wait -NoNewWindow -ArgumentList '--strictness-level', '8', '--validate-in-process', '--timeout-ms', '300000', '--validate', "`"$vst3`""
+          if ($p.ExitCode -ne 0) { throw "pluginval failed ($($p.ExitCode))" }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: arm-results
+          path: arm-results
