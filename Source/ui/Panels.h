@@ -4,36 +4,22 @@
 namespace stsat
 {
 
-/** Tiny "L ── R" balance control drawn under the Level knob. */
-class PanStrip : public st::ParameterControl
-{
-public:
-    PanStrip (juce::RangedAudioParameter&, juce::UndoManager*);
-    void paint (juce::Graphics&) override;
-    void mouseEnter (const juce::MouseEvent&) override { repaint(); }
-    void mouseExit (const juce::MouseEvent&) override { repaint(); }
-    void mouseDown (const juce::MouseEvent&) override;
-    void mouseDrag (const juce::MouseEvent&) override;
-    void mouseUp (const juce::MouseEvent&) override;
-    void mouseDoubleClick (const juce::MouseEvent&) override { resetToDefault(); }
-
-private:
-    bool dragging = false;
-    float lastX = 0.0f;
-};
-
 //==============================================================================
-/** The band control bar that floats over the display (Saturn-style): a short translucent bar
-    with grey buttons sitting on its top edge and knobs hanging from it. */
+/** The controls of one band, laid out on the glass that floats over the display (st::FrostPane draws the glass, so
+    that stays put while the controls of two bands cross-fade). All of them use the band's colour.
+
+    The big knob: Drive in the middle, Gain (`level`) on the ring. The left / right knob: Spread (`drive_spread`) in
+    the middle, Pan on the ring. The four tone parameters are points on one curve. */
 class FloatingBandPanel : public juce::Component
 {
 public:
     FloatingBandPanel (StSatProcessor&, int band);
 
     int getBand() const noexcept { return band; }
-    static constexpr int width = 736, height = 136;
+    static constexpr int width = 708, height = 147;
+    static constexpr float radius = 16.0f;
 
-    /** Called when the user clicks the Dynamics caption (to open the detail popover). */
+    /** Called when the user clicks the dots next to Dynamics / Space (to open the detail popover). */
     std::function<void()> onDynamicsDetail;
     std::function<void()> onSpaceDetail;
     juce::Point<int> getSpaceAnchor() const;
@@ -44,20 +30,23 @@ public:
     void resized() override;
 
 private:
+    /** Three dots: opens more controls. */
+    struct DotsButton : public juce::Button
+    {
+        explicit DotsButton (const juce::String& tip);
+        void paintButton (juce::Graphics&, bool over, bool down) override;
+    };
+
     StSatProcessor& proc;
     const int band;
 
     std::unique_ptr<st::ToggleChip> bypass, solo, mute;
     std::unique_ptr<st::Dropdown> channels, style;
     st::IconButton closeButton { st::icons::Icon::close, "Remove band" };
-    std::unique_ptr<st::Knob> mix, feedback, fbFreq, dynamics, drive, level;
-    std::array<std::unique_ptr<st::Fader>, 4> tone;
-    st::FlatButton dynDetail { "", "Upward / downward dynamics detail" };
-    std::unique_ptr<st::Knob> space;
-    st::FlatButton spaceDetail { "", "Space: reverb sound, compression and ducking" };
-
-    juce::Rectangle<float> box;
-    juce::Rectangle<int> toneArea;
+    std::unique_ptr<st::Knob> mix, feedback, fbFreq, dynamics, drive, sides, space;
+    std::unique_ptr<st::ToneCurve> tone;
+    DotsButton dynDetail { "Upward / downward dynamics detail" };
+    DotsButton spaceDetail { "Space: reverb sound, compression and ducking" };
 };
 
 //==============================================================================
@@ -94,7 +83,7 @@ public:
     SpacePopover (StSatProcessor&, int band);
     ~SpacePopover() override { stopTimer(); }
 
-    static constexpr int panelWidth = 660, panelHeight = 292;
+    static constexpr int panelWidth = 660, panelHeight = 270;
     static constexpr int width = panelWidth + 2 * margin, height = panelHeight + 2 * margin;
     int getBand() const noexcept { return band; }
 

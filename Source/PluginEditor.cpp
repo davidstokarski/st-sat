@@ -6,19 +6,23 @@ StSatEditor::StSatEditor (StSatProcessor& p)
     : EditorBase (p, designWidth, designHeight),
       proc (p),
       display (p),
+      glass (display, [this] (juce::Graphics& g, juce::Rectangle<int> area) { paintFrostBackdrop (g, area); }),
       footer (p)
 {
     header.setProductName ("Sat");
+    header.setLogoColour (juce::Colours::white);
     header.setMultiViewCallback ([this] { toggleMultiView(); });
 
     auto& content = getContent();
     content.addAndMakeVisible (display);
+    glass.setRadius (FloatingBandPanel::radius);
+    content.addAndMakeVisible (glass);
     content.addAndMakeVisible (footer);
     footer.setBufferedToImage (true);
     header.setBufferedToImage (true);
     header.toFront (false);
 
-    display.setHandleRange (104.0f, (float) panelY - 24.0f);
+    display.setHandleRange (104.0f, (float) panelY - 38.0f);   // the style name below a handle stays clear of the glass
     display.onBandSelected = [this] (int b) { selectBand (b); };
     display.onFrame = [this] (double dt) { animate (dt); };
 
@@ -158,15 +162,20 @@ void StSatEditor::animate (double dt)
     panelFade.setTarget (1.0f);
     panelFade.tick (dt, 14.0f);
 
-    bandPanel->setBounds (juce::roundToInt (panelX.current), panelY + juce::roundToInt ((1.0f - panelFade.current) * 8.0f),
+    bandPanel->setBounds (juce::roundToInt (panelX.current), panelY + juce::roundToInt ((1.0f - panelFade.current) * 5.0f),
                           FloatingBandPanel::width, FloatingBandPanel::height);
     bandPanel->setAlpha (panelFade.current);
+    glass.setGlassBounds ({ bandPanel->getX(), panelY, FloatingBandPanel::width, FloatingBandPanel::height });
 
     if (outgoingPanel != nullptr)
     {
         outgoingFade.setTarget (0.0f);
         if (! outgoingFade.tick (dt, 18.0f) || outgoingFade.current < 0.02f) outgoingPanel.reset();
-        else outgoingPanel->setAlpha (outgoingFade.current);
+        else
+        {
+            outgoingPanel->setAlpha (outgoingFade.current);
+            outgoingPanel->setTopLeftPosition (bandPanel->getX(), panelY);   // stays on the glass while that slides over
+        }
     }
 
     if (popover != nullptr)
@@ -179,7 +188,7 @@ void StSatEditor::animate (double dt)
         const int w = popover->getWidth() > 0 ? popover->getWidth() : (popoverKind == PopoverKind::space ? SpacePopover::width : DynamicsPopover::width);
         const int h = popoverKind == PopoverKind::space ? SpacePopover::height : DynamicsPopover::height;
         const int x = juce::jlimit (8 - m, designWidth - 8 + m - w, anchor.x - w / 2);
-        const int y = panelY - h + m - 2 + juce::roundToInt ((1.0f - popoverFade.current) * 10.0f);
+        const int y = panelY - h + m - 6 + juce::roundToInt ((1.0f - popoverFade.current) * 10.0f);
         popover->setBounds (x, y, popoverKind == PopoverKind::space ? SpacePopover::width : DynamicsPopover::width, h);
         popover->setAlpha (popoverFade.current);
     }
@@ -199,6 +208,36 @@ void StSatEditor::toggleMultiView()
     getContent().addAndMakeVisible (*multiView);
     multiView->setBounds (getContent().getLocalBounds());
     multiView->toFront (true);
+}
+
+void StSatEditor::paintBackground (juce::Graphics& g, juce::Rectangle<int> area)
+{
+    EditorBase::paintBackground (g, area);
+    // a slightly darker strip behind the header, with a faint hairline under it
+    const auto& t = st::Theme::get();
+    const float w = (float) area.getWidth(), h = (float) EditorBase::headerHeight;
+    g.setColour (t.bg0.withAlpha (0.55f));
+    g.fillRect (0.0f, 0.0f, w, h);
+    st::paint::fadedLine (g, { 0.0f, h - 0.5f }, { w, h - 0.5f }, juce::Colours::white.withAlpha (0.06f), 1.0f, 0.05f);
+}
+
+void StSatEditor::paintFrostBackdrop (juce::Graphics& g, juce::Rectangle<int>)
+{
+    // The background is cached per pixel scale, so painting it at the frost's small scale would rebuild that cache
+    // every frame. The frost only needs a blurry copy: keep our own, at half size.
+    if (backdropCopy.isNull())
+    {
+        backdropCopy = juce::Image (juce::Image::RGB, designWidth / 2, designHeight / 2, true, juce::SoftwareImageType());
+        juce::Graphics bg (backdropCopy);
+        bg.addTransform (juce::AffineTransform::scale (0.5f));
+        const auto& t = st::Theme::get();
+        juce::ColourGradient grad (t.displayTop, 0.0f, 0.0f, t.bg0, 0.0f, (float) designHeight, false);
+        grad.addColour (0.45, t.displayTop.interpolatedWith (t.bg0, 0.55f));
+        grad.addColour (0.75, t.bg1);
+        bg.setGradientFill (grad);
+        bg.fillAll();
+    }
+    g.drawImageTransformed (backdropCopy, juce::AffineTransform::scale (2.0f));
 }
 
 void StSatEditor::layout (juce::Rectangle<int>)

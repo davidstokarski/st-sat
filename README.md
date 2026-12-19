@@ -72,7 +72,9 @@ version in `CMakeLists.txt` (bump `project(... VERSION x.y.z)` first for a new r
 ## Usage tips
 - Drag a band's grey handle up/down for its level; drag the dashed-line grips to move crossovers; double-click the
   display to add a band; × on the band bar removes it.
-- Drag the red ring of Drive to spread drive between L/R; drag Level's ring to pan.
+- The big knob has three parts: drag the middle for drive, the ring of ticks for the band's gain, the arc outside for the
+  modulation depth. Spread / Pan works the same way: spread in the middle, pan on the ring.
+- Tone is one curve with four points: drag a point up or down.
 - `•••` next to Dynamics or Space opens their detail panels.
 - Alt-click or double-click resets a knob; cmd-click types a value; shift-drag for fine control.
 

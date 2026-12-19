@@ -10,12 +10,14 @@ public:
     ~StSatEditor() override;
 
     static constexpr int designWidth = 1040, designHeight = 690;
-    static constexpr int displayHeight = 478, panelY = 334, modStripY = 486, footerHeight = 40;
+    static constexpr int displayHeight = 478, panelY = 330, modStripY = 486, footerHeight = 40;
 
 private:
     StSatProcessor& proc;
 
     stsat::MultibandDisplay display;
+    st::FrostPane glass;                       // the pane the band controls lie on
+    juce::Image backdropCopy;                  // small copy of the background for the frost
     std::unique_ptr<stsat::FloatingBandPanel> bandPanel, outgoingPanel;
     std::unique_ptr<juce::Component> popover;
     enum class PopoverKind { none, dynamics, space };
@@ -30,6 +32,8 @@ private:
     int selectedBand = 0;
 
     void layout (juce::Rectangle<int> body) override;
+    void paintBackground (juce::Graphics&, juce::Rectangle<int>) override;
+    void paintFrostBackdrop (juce::Graphics&, juce::Rectangle<int>);
 
     void selectBand (int b, bool animate = true, bool force = false);
     void togglePopover (PopoverKind);

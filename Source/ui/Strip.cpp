@@ -1,4 +1,5 @@
 #include "Strip.h"
+#include "Look.h"
 
 namespace stsat
 {
@@ -34,7 +35,6 @@ void SatStrip::rebuild()
     {
         auto k = std::make_unique<st::Knob> (prm, &proc.undoManager, label);
         k->setSize (st::Knob::Size::small);
-        k->setLook (st::Knob::Look::arc);
         k->setColour (c);
         addAndMakeVisible (*k);
         knobs.push_back (std::move (k));
@@ -42,10 +42,10 @@ void SatStrip::rebuild()
     for (int b = 0; b < bands; ++b)
     {
         auto& style = proc.bandParam (b, "style");
-        make (proc.bandParam (b, "drive"), style.getCurrentValueAsText().toUpperCase(), t.seriesColour (b));
+        make (proc.bandParam (b, "drive"), style.getCurrentValueAsText(), look::bandColour (b));
     }
-    make (proc.param (ids::mix), "MIX", t.accent);
-    make (proc.param (ids::outputGain), "OUT", t.accent);
+    make (proc.param (ids::mix), "Mix", t.accent);
+    make (proc.param (ids::outputGain), "Out", t.accent);
     resized();
 }
 
@@ -102,7 +102,7 @@ void SatStrip::timerCallback()
     if (juce::jlimit (1, kMaxBands, proc.getNumBands()) != bands) rebuild();
     // style labels follow the bands' styles
     for (int b = 0; b < bands && b < (int) knobs.size(); ++b)
-        knobs[(size_t) b]->setLabel (proc.bandParam (b, "style").getCurrentValueAsText().toUpperCase());
+        knobs[(size_t) b]->setLabel (proc.bandParam (b, "style").getCurrentValueAsText());
     if (spectrum->update (1.0 / 30.0)) repaint();
 }
 

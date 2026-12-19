@@ -1,96 +1,59 @@
 #include "Panels.h"
+#include "Look.h"
 
 namespace stsat
 {
 
 //==============================================================================
-PanStrip::PanStrip (juce::RangedAudioParameter& p, juce::UndoManager* um) : st::ParameterControl (p, um)
+FloatingBandPanel::DotsButton::DotsButton (const juce::String& tip) : juce::Button (tip)
 {
-    setMouseCursor (juce::MouseCursor::LeftRightResizeCursor);
-    setTooltip ("Band balance (double-click to centre)");
+    setTooltip (tip);
+    setMouseCursor (juce::MouseCursor::PointingHandCursor);
 }
 
-void PanStrip::paint (juce::Graphics& g)
+void FloatingBandPanel::DotsButton::paintButton (juce::Graphics& g, bool over, bool)
 {
     const auto& t = st::Theme::get();
-    auto r = getLocalBounds().toFloat();
-    const bool over = isMouseOver() || dragging;
-
-    g.setFont (st::fonts::semibold (10.5f));
-    g.setColour (t.text.withAlpha (normValue < 0.49f ? 0.95f : 0.55f));
-    g.drawText ("L", r.removeFromLeft (10.0f), juce::Justification::centred, false);
-    g.setColour (t.text.withAlpha (normValue > 0.51f ? 0.95f : 0.55f));
-    g.drawText ("R", r.removeFromRight (10.0f), juce::Justification::centred, false);
-
-    auto track = r.reduced (5.0f, 0.0f).withSizeKeepingCentre (r.getWidth() - 10.0f, 2.0f);
+    const auto c = getLocalBounds().toFloat().getCentre();
     if (over)
     {
-        g.setColour (juce::Colours::black.withAlpha (0.5f));
-        g.fillRoundedRectangle (track, 1.0f);
+        g.setColour (juce::Colours::white.withAlpha (0.09f));
+        g.fillRoundedRectangle (getLocalBounds().toFloat().reduced (1.0f), 6.0f);
     }
-    const float x = track.getX() + track.getWidth() * normValue;
-    g.setColour (t.text.withAlpha (over ? 0.9f : 0.0f));
-    g.fillEllipse (juce::Rectangle<float> (6.0f, 6.0f).withCentre ({ x, track.getCentreY() }));
-
-    if (std::abs (normValue - 0.5f) > 0.01f && ! over)
-    {
-        g.setColour (st::Theme::get().accent2.withAlpha (0.8f));
-        g.fillRect (juce::Rectangle<float> (juce::jmin (x, track.getCentreX()), track.getY(), std::abs (x - track.getCentreX()), 2.0f));
-    }
-}
-
-void PanStrip::mouseDown (const juce::MouseEvent& e)
-{
-    if (e.mods.isPopupMenu()) { showContextMenu ({}); return; }
-    if (e.mods.isAltDown()) { resetToDefault(); return; }
-    dragging = true;
-    lastX = e.position.x;
-    beginEdit();
-}
-
-void PanStrip::mouseDrag (const juce::MouseEvent& e)
-{
-    if (! dragging) return;
-    normValue = juce::jlimit (0.0f, 1.0f, normValue + (e.position.x - lastX) / (e.mods.isShiftDown() ? 600.0f : 120.0f));
-    lastX = e.position.x;
-    setNormalisedDuringEdit (normValue);
-    repaint();
-}
-
-void PanStrip::mouseUp (const juce::MouseEvent&)
-{
-    if (! dragging) return;
-    dragging = false;
-    endEdit();
-    repaint();
+    g.setColour (over ? t.text : t.silkInkQuiet);
+    for (float dx : { -4.0f, 0.0f, 4.0f })
+        g.fillEllipse (juce::Rectangle<float> (2.4f, 2.4f).withCentre (c.translated (dx, 0.0f)));
 }
 
 //==============================================================================
 FloatingBandPanel::FloatingBandPanel (StSatProcessor& p, int b) : proc (p), band (b)
 {
-    const auto& t = st::Theme::get();
+    const auto colour = look::bandColour (b);
     auto* um = &proc.undoManager;
     auto P = [this] (const char* s) -> juce::RangedAudioParameter& { return proc.bandParam (band, s); };
 
-    bypass = std::make_unique<st::ToggleChip> (P ("bypass"), um, "", t.accent2);
+    bypass = std::make_unique<st::ToggleChip> (P ("bypass"), um, "", colour);
     bypass->setIcon (st::icons::Icon::power);
     bypass->setInverted (true);
-    bypass->setGreyStyle (true);
     bypass->setTooltip ("Band on/off");
 
-    solo = std::make_unique<st::ToggleChip> (P ("solo"), um, "S", t.warning);
-    mute = std::make_unique<st::ToggleChip> (P ("mute"), um, "M", t.danger);
-    solo->setGreyStyle (true);
-    mute->setGreyStyle (true);
+    solo = std::make_unique<st::ToggleChip> (P ("solo"), um, "S", colour);
+    mute = std::make_unique<st::ToggleChip> (P ("mute"), um, "M", colour);
     solo->setTooltip ("Solo band");
     mute->setTooltip ("Mute band");
 
     channels = std::make_unique<st::Dropdown> (P ("chan"), um);
-    channels->setGreyStyle (true);
+    channels->setAccent (colour);
     channels->setTooltip ("Process stereo, mid, side, left or right only");
+    channels->setGlyph ([] (juce::Graphics& g, juce::Rectangle<float> r, juce::Colour c)
+    {
+        g.setColour (c);
+        for (float dx : { -1.9f, 1.9f })
+            g.drawEllipse (juce::Rectangle<float> (7.0f, 7.0f).withCentre ({ r.getX() + 6.4f + dx, r.getCentreY() }), 1.2f);
+    });
 
     style = std::make_unique<st::Dropdown> (P ("style"), um);
-    style->setGreyStyle (true);
+    style->setAccent (colour);
     style->buildMenu = [] (int current)
     {
         juce::PopupMenu menu;
@@ -104,58 +67,73 @@ FloatingBandPanel::FloatingBandPanel (StSatProcessor& p, int b) : proc (p), band
         return menu;
     };
     style->setTooltip ("Distortion style (mouse wheel to step)");
+    style->setGlyph ([] (juce::Graphics& g, juce::Rectangle<float> r, juce::Colour c)
+    {
+        // a soft-clipping curve
+        const float x = r.getX() + 1.5f, y = r.getCentreY();
+        juce::Path s;
+        s.startNewSubPath (x, y + 4.0f);
+        s.cubicTo (x + 6.2f, y + 4.0f, x + 5.2f, y - 4.0f, x + 10.2f, y - 4.0f);
+        s.lineTo (x + 12.6f, y - 4.0f);
+        g.setColour (c);
+        g.strokePath (s, juce::PathStrokeType (1.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    });
 
     for (juce::Component* c : { (juce::Component*) bypass.get(), (juce::Component*) solo.get(), (juce::Component*) mute.get(),
                                 (juce::Component*) channels.get(), (juce::Component*) style.get(), (juce::Component*) &closeButton })
         addAndMakeVisible (c);
 
-    closeButton.setMinimal (false);
+    closeButton.setMinimal (true);
     closeButton.onClick = [this] { if (onRemoveBand) onRemoveBand(); };
     closeButton.setVisible (proc.getNumBands() > 1);
 
-    auto knob = [&] (std::unique_ptr<st::Knob>& k, const char* id, const char* label, st::Knob::Size size, st::Knob::Look look, const char* tip)
+    auto knob = [&] (std::unique_ptr<st::Knob>& k, const char* id, const char* label, const char* tip)
     {
         k = std::make_unique<st::Knob> (P (id), um, label);
-        k->setSize (size);
-        k->setLook (look);
-        k->setColour (t.accent);
+        k->setSize (st::Knob::Size::small);
+        k->setDialSize (54.0f);
+        k->setColour (colour);
         k->setTooltip (tip);
         addAndMakeVisible (*k);
     };
 
-    using L = st::Knob::Look;
-    knob (mix, "mix", "Mix", st::Knob::Size::medium, L::classic, "Dry/wet for this band");
-    knob (feedback, "fb", "Feedback", st::Knob::Size::medium, L::classic, "Resonant feedback around the saturator");
-    knob (fbFreq, "fb_freq", "Freq", st::Knob::Size::medium, L::classic, "Feedback resonance frequency");
-    knob (dynamics, "dyn", "Dynamics", st::Knob::Size::medium, L::classic,
-          "Upward + downward dynamics: right compresses (lifts quiet, tames loud), left expands");
-    knob (drive, "drive", "Drive", st::Knob::Size::large, L::ringed, "Amount of saturation");
-    knob (level, "level", "Level", st::Knob::Size::medium, L::ringed, "Band output level");
+    knob (mix, "mix", "Mix", "Dry/wet for this band");
+    knob (feedback, "fb", "Feedback", "Resonant feedback around the saturator");
+    knob (fbFreq, "fb_freq", "Freq", "Feedback resonance frequency");
+    knob (dynamics, "dyn", "Dynamics", "Upward + downward dynamics: right compresses (lifts quiet, tames loud), left expands");
+    dynamics->setBipolar (true);
+    knob (space, "space_mix", "Space", "Per-band reverb amount. Click the dots for sound, compression and ducking.");
 
-    const char* toneIds[4] = { "tone_low", "tone_lmid", "tone_hmid", "tone_high" };
-    const char* toneTips[4] = { "Low shelf (110 Hz)", "Low-mid (550 Hz)", "High-mid (2.6 kHz)", "High shelf (7.5 kHz)" };
-    for (int i = 0; i < 4; ++i)
-    {
-        tone[(size_t) i] = std::make_unique<st::Fader> (P (toneIds[i]), um);
-        tone[(size_t) i]->setTooltip (toneTips[i]);
-        addAndMakeVisible (*tone[(size_t) i]);
-    }
+    knob (drive, "drive", "Drive", "Middle: Drive, the amount of saturation. Ring: Gain, how loud the band comes out (the bar on the display is the "
+                                   "same gain). Outer arc: how far modulation moves them.");
+    drive->setLook (st::Knob::Look::dial);
+    drive->setDialSize (0.0f);
+    drive->valueToText = [] (float db) { return st::params::formatDb (db, 1, true, false); };
+    drive->setRimParameter (&P ("level"), "Gain");
+    drive->setRimStyle (st::Knob::RimStyle::ticks);
+    drive->setRimCentreValue (0.0f);          // 0 dB points straight up
+    drive->setCentreReadout (true);
 
-    drive->setRimParameter (&P ("drive_spread"), "Spread");
-    drive->setTooltip ("Drive. Drag the red ring to spread the drive between left and right.");
-    level->setRimParameter (&P ("pan"), "Pan");
-    level->setTooltip ("Band level. Drag the red ring to pan the band.");
+    knob (sides, "drive_spread", "Spread", "Middle: Spread drives one side harder than the other. Ring: Pan moves the band left or right.");
+    sides->setLook (st::Knob::Look::dial);
+    sides->setDialSize (82.0f);
+    sides->setCaptionOverlap (6.6f);
+    sides->setBipolar (true);
+    sides->setRimParameter (&P ("pan"), "Pan");
+    sides->setRimStyle (st::Knob::RimStyle::mark);
 
-    knob (space, "space_mix", "Space", st::Knob::Size::medium, L::classic, "Per-band reverb amount. Click the dots for sound, compression and ducking.");
-    spaceDetail.setButtonText (juce::String (juce::CharPointer_UTF8 ("\xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2")));
-    spaceDetail.setFontHeight (11.0f);
-    spaceDetail.onClick = [this] { if (onSpaceDetail) onSpaceDetail(); };
-    addAndMakeVisible (spaceDetail);
+    tone = std::make_unique<st::ToneCurve> (std::vector<st::ToneCurve::Point> {
+        { &P ("tone_low"),  "Low",      "Tone: low shelf (110 Hz)" },
+        { &P ("tone_lmid"), "Low mid",  "Tone: low mid (550 Hz)" },
+        { &P ("tone_hmid"), "High mid", "Tone: high mid (2.6 kHz)" },
+        { &P ("tone_high"), "High",     "Tone: high shelf (7.5 kHz)" } }, um, "Tone");
+    tone->setColour (colour);
+    addAndMakeVisible (*tone);
 
-    dynDetail.setButtonText (juce::String (juce::CharPointer_UTF8 ("\xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2")));
-    dynDetail.setFontHeight (11.0f);
     dynDetail.onClick = [this] { if (onDynamicsDetail) onDynamicsDetail(); };
+    spaceDetail.onClick = [this] { if (onSpaceDetail) onSpaceDetail(); };
     addAndMakeVisible (dynDetail);
+    addAndMakeVisible (spaceDetail);
 }
 
 juce::Point<int> FloatingBandPanel::getSpaceAnchor() const
@@ -170,92 +148,58 @@ juce::Point<int> FloatingBandPanel::getDynamicsAnchor() const
 
 void FloatingBandPanel::resized()
 {
-    box = juce::Rectangle<float> (14.0f, 22.0f, (float) width - 28.0f, 62.0f);
+    // tabs
+    constexpr int by = 14, bh = 22;
+    bypass->setBounds (15, by, 28, bh);
+    channels->setBounds (51, by, 81, bh);
+    style->setBounds (140, by, 140, bh);
+    solo->setBounds (601, by, 26, bh);
+    mute->setBounds (633, by, 26, bh);
+    closeButton.setBounds (670, by, 22, bh);
 
-    // Buttons straddling the top edge of the bar
-    const int by = 10, bh = 23;
-    bypass->setBounds (28, by, 30, bh);
-    channels->setBounds (64, by, 78, bh);
-    style->setBounds (148, by, 146, bh);
-    closeButton.setBounds (width - 56, by, 30, bh);
-    mute->setBounds (width - 90, by, 28, bh);
-    solo->setBounds (width - 122, by, 28, bh);
+    // small knobs: dial centres on y = 68, captions on y = 108
+    auto small = [] (st::Knob& k, int cx) { k.setBounds (cx - 33, 36, 66, 80); };
+    small (*mix, 38);
+    small (*feedback, 110);
+    small (*fbFreq, 168);
+    small (*dynamics, 242);
+    small (*space, 661);
+    dynDetail.setBounds (262, 39, 24, 16);
+    spaceDetail.setBounds (680, 39, 24, 16);
 
-    // Knobs hang from the bar
-    mix->setBounds (22, 38, 60, 74);
-    feedback->setBounds (92, 38, 66, 74);
-    fbFreq->setBounds (152, 38, 60, 74);
-    dynamics->setBounds (222, 38, 70, 74);
-    dynDetail.setBounds (dynamics->getRight() - 18, 36, 22, 14);
-    drive->setBounds (298, 2, 112, 132);
-
-    toneArea = juce::Rectangle<int> (420, 24, 104, 96);
-    for (int i = 0; i < 4; ++i)
-        tone[(size_t) i]->setBounds (toneArea.getX() + i * 26, toneArea.getY(), 26, 82);
-
-    level->setBounds (536, 36, 88, 96);
-    space->setBounds (640, 38, 70, 74);
-    spaceDetail.setBounds (space->getRight() - 16, 36, 22, 14);
+    drive->setBounds (280, 3, 120, 136);
+    tone->setBounds (405, 28, 106, 88);
+    sides->setBounds (514, 25, 104, 91);
 }
 
 void FloatingBandPanel::paint (juce::Graphics& g)
 {
-    const auto& t = st::Theme::get();
-
-    // The bar: translucent dark grey with a faint edge light
-    g.setColour (juce::Colours::black.withAlpha (0.35f));
-    g.fillRoundedRectangle (box.translated (0.0f, 3.0f).expanded (2.0f), 9.0f);
-    g.setColour (t.glassPanel);
-    g.fillRoundedRectangle (box, 8.0f);
-    g.setColour (juce::Colours::white.withAlpha (0.035f));
-    g.drawRoundedRectangle (box.reduced (0.5f), 8.0f, 1.0f);
-    {
-        // top edge light: bright in the middle, fading towards both ends
-        juce::ColourGradient edge (juce::Colours::white.withAlpha (0.0f), box.getX(), 0.0f, juce::Colours::white.withAlpha (0.0f), box.getRight(), 0.0f, false);
-        edge.addColour (0.25, juce::Colours::white.withAlpha (0.13f));
-        edge.addColour (0.75, juce::Colours::white.withAlpha (0.13f));
-        g.setGradientFill (edge);
-        g.fillRect (box.getX() + 8.0f, box.getY() + 0.5f, box.getWidth() - 16.0f, 1.0f);
-    }
-
-    // "FEEDBACK — FREQ" link line between the two captions
-    {
-        const float y = (float) feedback->getBottom() - 10.0f;
-        const float x0 = (float) feedback->getRight() - 2.0f, x1 = (float) fbFreq->getX() + 13.0f;
-        g.setColour (t.text.withAlpha (0.5f));
-        g.fillRect (x0, y, juce::jmax (0.0f, x1 - x0), 1.0f);
-    }
-
-    // Compress / expand glyphs either side of the Dynamics knob (like the original)
-    {
-        auto d = dynamics->getDialBounds().translated ((float) dynamics->getX(), (float) dynamics->getY());
-        const float y = d.getBottom() - 2.0f;
-        g.setColour (t.text.withAlpha (0.45f));
-        // expand: arrows apart
-        auto l = juce::Point<float> (d.getX() - 2.0f, y);
-        g.drawLine (l.x - 5.0f, y, l.x + 5.0f, y, 1.0f);
-        g.drawLine (l.x - 5.0f, y - 3.0f, l.x - 5.0f, y + 3.0f, 1.0f);
-        g.drawLine (l.x + 5.0f, y - 3.0f, l.x + 5.0f, y + 3.0f, 1.0f);
-        // compress: dense hatch
-        auto r = juce::Point<float> (d.getRight() + 2.0f, y);
-        for (int k = -2; k <= 2; ++k)
-            g.drawLine (r.x + (float) k * 2.0f, y - 3.0f, r.x + (float) k * 2.0f, y + 3.0f, 1.0f);
-    }
-
-    // TONE caption under the faders
-    st::paint::caption (g, "Tone", toneArea.toFloat().withTop ((float) toneArea.getBottom() - 16.0f).translated (0.0f, -2.0f),
-                        t.text.withAlpha (0.92f), juce::Justification::centred, 11.5f);
+    // the line that links Feedback and its Freq (a shown value needs the room)
+    if (fbFreq->isShowingValue()) return;
+    const float y = (float) feedback->getBottom() - 8.0f + 0.5f;
+    g.setColour (juce::Colours::white.withAlpha (0.22f));
+    g.fillRect (juce::Rectangle<float> (14.0f, 0.8f).withCentre ({ (float) fbFreq->getBounds().getCentreX() - 24.5f, y }));
 }
 
 //==============================================================================
-DynamicsPopover::DynamicsPopover (StSatProcessor& p, int b) : st::Popover ("Upward / Downward Dynamics", "Band " + juce::String (b + 1)), proc (p), band (b)
+/** Dark sunken area behind a graph. */
+static void paintWell (juce::Graphics& g, juce::Rectangle<float> r)
 {
-    const auto& t = st::Theme::get();
+    g.setColour (st::Theme::get().silkWell.withAlpha (0.8f));
+    g.fillRoundedRectangle (r, 9.0f);
+    g.setColour (juce::Colours::white.withAlpha (0.07f));
+    g.drawRoundedRectangle (r.reduced (0.5f), 8.5f, 0.9f);
+}
+
+DynamicsPopover::DynamicsPopover (StSatProcessor& p, int b) : st::Popover ("Upward / downward dynamics", "Band " + juce::String (b + 1)), proc (p), band (b)
+{
+    const auto colour = look::bandColour (b);
+    setTint (colour);
     auto* um = &proc.undoManager;
     auto P = [this] (const char* s) -> juce::RangedAudioParameter& { return proc.bandParam (band, s); };
 
-    position = std::make_unique<st::Segmented> (P ("dyn_pos"), um, juce::StringArray { "PRE", "POST" });
-    position->setAccent (t.accent2);
+    position = std::make_unique<st::Segmented> (P ("dyn_pos"), um, juce::StringArray { "Pre", "Post" });
+    position->setAccent (colour);
     position->setTooltip ("Apply dynamics before or after the saturation");
     addAndMakeVisible (*position);
 
@@ -263,14 +207,15 @@ DynamicsPopover::DynamicsPopover (StSatProcessor& p, int b) : st::Popover ("Upwa
     {
         k = std::make_unique<st::Knob> (P (id), um, label);
         k->setSize (st::Knob::Size::small);
+        k->setColour (colour);
         k->setTooltip (tip);
         addAndMakeVisible (*k);
     };
-    knob (upT, "dyn_up_thresh", "Up Thr", "Below this level the band is lifted (upward compression)");
-    knob (upR, "dyn_up_ratio", "Up Ratio", "Upward ratio");
+    knob (upT, "dyn_up_thresh", "Up thresh", "Below this level the band is lifted (upward compression)");
+    knob (upR, "dyn_up_ratio", "Up ratio", "Upward ratio");
     knob (attack, "dyn_attack", "Attack", "Detector attack");
-    knob (downT, "dyn_down_thresh", "Down Thr", "Above this level the band is reduced (downward compression)");
-    knob (downR, "dyn_down_ratio", "Down Ratio", "Downward ratio");
+    knob (downT, "dyn_down_thresh", "Down thresh", "Above this level the band is reduced (downward compression)");
+    knob (downR, "dyn_down_ratio", "Down ratio", "Downward ratio");
     knob (release, "dyn_release", "Release", "Detector release");
 
     startTimerHz (30);
@@ -299,9 +244,10 @@ void DynamicsPopover::paintContent (juce::Graphics& g)
 {
     const auto& t = st::Theme::get();
 
+    const auto colour = look::bandColour (band);
+
     // Transfer curve
-    g.setColour (juce::Colours::black.withAlpha (0.35f));
-    g.fillRoundedRectangle (graph, 6.0f);
+    paintWell (g, graph);
 
     auto v = [this] (const char* s) { return proc.apvts.getRawParameterValue (ids::band (band, s))->load(); };
     st::dsp::UpDownCompressor::Params p;
@@ -335,7 +281,7 @@ void DynamicsPopover::paintContent (juce::Graphics& g)
         const float out = in + st::dsp::UpDownCompressor::computeStaticGainDb (in, p);
         if (i == 0) curve.startNewSubPath (toX (in), toY (out)); else curve.lineTo (toX (in), toY (out));
     }
-    g.setColour (t.accent2.withAlpha (active ? 1.0f : 0.35f));
+    g.setColour (colour.withAlpha (active ? 1.0f : 0.35f));
     g.strokePath (curve, juce::PathStrokeType (1.8f, juce::PathStrokeType::curved));
 
     if (active && liveIn > lo)
@@ -354,7 +300,7 @@ void DynamicsPopover::paintContent (juce::Graphics& g)
     }
     else
     {
-        g.setColour (liveGain >= 0.0f ? t.positive : t.accent2);
+        g.setColour (t.text);
         g.drawText (st::params::formatDb (liveGain, 1), graph.reduced (8.0f, 6.0f), juce::Justification::topLeft, false);
     }
 }
@@ -362,38 +308,37 @@ void DynamicsPopover::paintContent (juce::Graphics& g)
 //==============================================================================
 SpacePopover::SpacePopover (StSatProcessor& p, int b) : st::Popover ("Space", "Band " + juce::String (b + 1)), proc (p), band (b)
 {
-    const auto& t = st::Theme::get();
+    const auto colour = look::bandColour (b);
+    setTint (colour);
     auto* um = &proc.undoManager;
     auto P = [this] (const char* s) -> juce::RangedAudioParameter& { return proc.bandParam (band, s); };
 
-    juce::StringArray upper;
-    for (auto& n : spaceTypeNames) upper.add (n.toUpperCase());
-    type = std::make_unique<st::Segmented> (P ("space_type"), um, upper);
-    type->setAccent (t.accent2);
+    type = std::make_unique<st::Segmented> (P ("space_type"), um, spaceTypeNames);
+    type->setAccent (colour);
     type->setTooltip ("Reverb sound");
     addAndMakeVisible (*type);
 
-    auto knob = [&] (std::unique_ptr<st::Knob>& k, const char* id, const char* label, const char* tip, bool ringed = false)
+    auto knob = [&] (std::unique_ptr<st::Knob>& k, const char* id, const char* label, const char* tip)
     {
         k = std::make_unique<st::Knob> (P (id), um, label);
         k->setSize (st::Knob::Size::small);
-        k->setLook (ringed ? st::Knob::Look::ringed : st::Knob::Look::classic);
-        k->setColour (t.accent);
+        k->setDialSize (50.0f);
+        k->setColour (colour);
         k->setTooltip (tip);
         addAndMakeVisible (*k);
     };
-    knob (amount, "space_mix", "Amount", "How much reverb is added to this band", true);
+    knob (amount, "space_mix", "Amount", "How much reverb is added to this band");
     knob (decay, "space_decay", "Decay", "Reverb time (RT60)");
     knob (size, "space_size", "Size", "Room size");
     knob (predelay, "space_predelay", "Pre-delay", "Gap before the reverb starts");
     knob (tone, "space_tone", "Tone", "Darker or brighter tail");
+    tone->setBipolar (true);
     knob (width_, "space_width", "Width", "Stereo width of the reverb");
     knob (comp, "space_comp", "Compress", "Compresses the reverb tail so it sits steadier");
     knob (duck, "space_duck", "Duck", "Pulls the reverb down while the chosen source is playing");
     knob (release, "space_duck_release", "Release", "How quickly the reverb comes back after ducking");
 
     duckSource = std::make_unique<st::Dropdown> (P ("space_duck_src"), um);
-    duckSource->setGreyStyle (true);
     duckSource->setTooltip ("What the reverb ducks against");
     addAndMakeVisible (*duckSource);
 
@@ -416,16 +361,16 @@ void SpacePopover::timerCallback()
 void SpacePopover::layoutContent (juce::Rectangle<int> r)
 {
     type->setBounds (r.removeFromTop (26));
-    r.removeFromTop (14);
+    r.removeFromTop (10);
 
-    auto rowA = r.removeFromTop (88);
+    auto rowA = r.removeFromTop (78);
     graph = rowA.removeFromRight (172).toFloat().reduced (0.0f, 6.0f);
     rowA.removeFromRight (12);
     const int kw = rowA.getWidth() / 6;
     for (auto* k : { amount.get(), decay.get(), size.get(), predelay.get(), tone.get(), width_.get() })
         k->setBounds (rowA.removeFromLeft (kw));
 
-    r.removeFromTop (34);
+    r.removeFromTop (30);
     auto rowB = r;
     dynArea = rowB.toFloat();
     rowB.removeFromLeft (8);
@@ -440,12 +385,12 @@ void SpacePopover::layoutContent (juce::Rectangle<int> r)
 void SpacePopover::paintContent (juce::Graphics& g)
 {
     const auto& t = st::Theme::get();
+    const auto colour = look::bandColour (band);
     const auto bg = getPanelBounds().toFloat();
 
     // Reverb envelope preview: pre-delay, build-up and decay, ducking shown as a dip.
     {
-        g.setColour (juce::Colours::black.withAlpha (0.32f));
-        g.fillRoundedRectangle (graph, 6.0f);
+        paintWell (g, graph);
 
         auto v = [this] (const char* s) { return proc.apvts.getRawParameterValue (ids::band (band, s))->load(); };
         const float decaySec = v ("space_decay"), pre = v ("space_predelay") * 0.001f;
@@ -476,10 +421,10 @@ void SpacePopover::paintContent (juce::Graphics& g)
         fill.closeSubPath();
 
         const bool on = v ("space_mix") > 0.05f;
-        g.setGradientFill (juce::ColourGradient (t.accent2.withAlpha (on ? 0.28f : 0.08f), 0.0f, area.getY(),
-                                                 t.accent2.withAlpha (0.0f), 0.0f, area.getBottom(), false));
+        g.setGradientFill (juce::ColourGradient (colour.withAlpha (on ? 0.28f : 0.08f), 0.0f, area.getY(),
+                                                 colour.withAlpha (0.0f), 0.0f, area.getBottom(), false));
         g.fillPath (fill);
-        g.setColour (t.accent2.withAlpha (on ? 0.95f : 0.35f));
+        g.setColour (colour.withAlpha (on ? 0.95f : 0.35f));
         g.strokePath (env, juce::PathStrokeType (1.6f, juce::PathStrokeType::curved));
 
         g.setFont (st::fonts::medium (10.0f));
@@ -491,14 +436,14 @@ void SpacePopover::paintContent (juce::Graphics& g)
     // Dynamics group: caption + live duck meter
     {
         const auto capY = (float) comp->getY() - 2.0f;
-        st::paint::caption (g, "Reverb Dynamics", juce::Rectangle<float> ((float) comp->getX(), capY - 16.0f, 260.0f, 14.0f),
+        st::paint::caption (g, "Reverb dynamics", juce::Rectangle<float> ((float) comp->getX(), capY - 16.0f, 260.0f, 14.0f),
                             t.textFaint, juce::Justification::centredLeft, 9.5f);
 
         auto meter = juce::Rectangle<float> ((float) duckSource->getX(), (float) duckSource->getBottom() + 12.0f, (float) duckSource->getWidth(), 5.0f);
         g.setColour (juce::Colours::black.withAlpha (0.45f));
         g.fillRoundedRectangle (meter, 2.5f);
         const float amt = juce::jlimit (0.0f, 1.0f, -duckDb / 30.0f);
-        g.setColour (t.accent2);
+        g.setColour (colour);
         g.fillRoundedRectangle (meter.withWidth (meter.getWidth() * amt), 2.5f);
         g.setFont (st::fonts::medium (10.0f));
         g.setColour (t.textFaint);
@@ -508,7 +453,7 @@ void SpacePopover::paintContent (juce::Graphics& g)
                             t.textFaint, juce::Justification::centredLeft, 9.5f);
 
         // soft divider between the shape and dynamics rows (fades at both ends)
-        const float y = (float) comp->getY() - 26.0f;
+        const float y = (float) comp->getY() - 24.0f;
         st::paint::fadedLine (g, { bg.getX() + 18.0f, y }, { bg.getRight() - 18.0f, y }, juce::Colours::white.withAlpha (0.08f), 1.0f, 0.5f);
     }
 }
@@ -564,10 +509,13 @@ void FooterBar::setAnalyzerMode (int m)
 void FooterBar::paint (juce::Graphics& g)
 {
     auto r = getLocalBounds().toFloat();
-    st::paint::tray (g, r);
+    const auto& t = st::Theme::get();
+    g.setColour (t.bg0.interpolatedWith (t.bg1, 0.72f));
+    g.fillRect (r);
+    st::paint::fadedLine (g, { r.getX(), r.getY() + 0.5f }, { r.getRight(), r.getY() + 0.5f }, juce::Colours::white.withAlpha (0.08f), 1.0f, 0.05f);
 
     for (float x : dividers)
-        st::paint::fadedLine (g, { x + 0.5f, r.getY() + 6.0f }, { x + 0.5f, r.getBottom() - 6.0f }, juce::Colours::white.withAlpha (0.10f), 1.0f, 0.5f);
+        st::paint::fadedLine (g, { x + 0.5f, r.getY() + 9.0f }, { x + 0.5f, r.getBottom() - 8.0f }, juce::Colours::white.withAlpha (0.11f), 1.0f, 0.25f);
 }
 
 void FooterBar::resized()
