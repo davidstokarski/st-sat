@@ -30,12 +30,21 @@ target_link_libraries(StSatDspTests
 
 # ---------------------------------------------------------------------------
 # Whole-plugin tests: processor smoke/stress tests + editor snapshots (PNG).
-#   StSatPluginTests [--snapshot <dir>] [--video <dir> [scene ...]]
+#   StSatPluginTests [--state-compat] [--snapshot <dir>] [--video <dir> [scene ...]]
 # Links the plugin's shared-code library, so it exercises the real processor.
 juce_add_console_app(StSatPluginTests PRODUCT_NAME "StSatPluginTests")
-target_sources(StSatPluginTests PRIVATE PluginTests.cpp VideoRender.cpp)
+target_sources(StSatPluginTests PRIVATE PluginTests.cpp VideoRender.cpp StateCompat.cpp)
 target_compile_features(StSatPluginTests PRIVATE cxx_std_20)
 target_link_libraries(StSatPluginTests PRIVATE STSat)
 target_include_directories(StSatPluginTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../Source")
 target_include_directories(StSatPluginTests PRIVATE $<TARGET_PROPERTY:STSat,INCLUDE_DIRECTORIES>)
 target_compile_definitions(StSatPluginTests PRIVATE $<TARGET_PROPERTY:STSat,COMPILE_DEFINITIONS> $<TARGET_PROPERTY:STSat,INTERFACE_COMPILE_DEFINITIONS>)
+
+# states saved by released versions (see fixtures/README.md), embedded so the tool runs anywhere
+file(GLOB STSAT_STATE_FIXTURES CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/fixtures/*.gz")
+juce_add_binary_data(StSatStateFixtures HEADER_NAME "StateFixtures.h" NAMESPACE "StateFixtures" SOURCES ${STSAT_STATE_FIXTURES})
+target_link_libraries(StSatPluginTests PRIVATE StSatStateFixtures)
+
+if(APPLE)
+    target_link_libraries(StSatPluginTests PRIVATE "-framework AudioToolbox")
+endif()
