@@ -939,6 +939,24 @@ struct StyleBank
         }
     }
 
+    /** fn (style i here, style i of the other channel's bank); returns what it returns. */
+    template <typename Fn>
+    auto withBoth (int i, StyleBank& o, Fn&& fn)
+    {
+        switch (i)
+        {
+            case 0:  return fn (s0, o.s0);    case 1:  return fn (s1, o.s1);    case 2:  return fn (s2, o.s2);
+            case 3:  return fn (s3, o.s3);    case 4:  return fn (s4, o.s4);    case 5:  return fn (s5, o.s5);
+            case 6:  return fn (s6, o.s6);    case 7:  return fn (s7, o.s7);    case 8:  return fn (s8, o.s8);
+            case 9:  return fn (s9, o.s9);    case 10: return fn (s10, o.s10);  case 11: return fn (s11, o.s11);
+            case 12: return fn (s12, o.s12);  case 13: return fn (s13, o.s13);  case 14: return fn (s14, o.s14);
+            case 15: return fn (s15, o.s15);  case 16: return fn (s16, o.s16);  case 17: return fn (s17, o.s17);
+            case 18: return fn (s18, o.s18);  case 19: return fn (s19, o.s19);  case 20: return fn (s20, o.s20);
+            case 21: return fn (s21, o.s21);  case 22: return fn (s22, o.s22);  case 23: return fn (s23, o.s23);
+            case 24: return fn (s24, o.s24);  case 25: return fn (s25, o.s25);  default: return fn (s26, o.s26);
+        }
+    }
+
     void prepare (const Setup& s) noexcept { forAll ([&] (auto& st) { st.prepare (s); }); }
     void reset (int i) noexcept { with (i, [] (auto& st) { st.reset(); }); }
     void resetAll() noexcept { forAll ([] (auto& st) { st.reset(); }); }

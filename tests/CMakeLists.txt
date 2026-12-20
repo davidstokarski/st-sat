@@ -22,6 +22,7 @@ target_compile_definitions(StSatDspTests PRIVATE
 
 target_link_libraries(StSatDspTests
     PRIVATE
+        st::st_shell
         juce::juce_dsp
         juce::juce_audio_formats
     PUBLIC

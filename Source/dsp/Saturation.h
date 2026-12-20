@@ -1,6 +1,6 @@
 #pragma once
 
-#include <juce_core/juce_core.h>
+#include <st_shell/st_shell.h>
 #include <atomic>
 #include <memory>
 
@@ -48,6 +48,20 @@ public:
     /** Process one sample frame (all channels at the same time index), in place. */
     void processFrame (float* frame, int numChannels) noexcept;
 
+    /** The path around the saturator: output -> filter -> * gain -> input, and a gain per channel into it. */
+    struct Loop
+    {
+        const float* gain = nullptr;               // feedback per sample; nullptr while there is none
+        const float* preGain[2] { nullptr, nullptr };   // per channel and sample, or nullptr
+        bool undoPreGain = false;                  // take it back off afterwards
+        st::dsp::Svf* filter = nullptr;            // hears the output also while there is no feedback
+        float* state = nullptr;                    // what it gave last, per channel
+    };
+
+    /** Up to two channels through the saturator with the path around it: processFrame() for every sample, but with the
+        style picked once per piece instead of per sample. */
+    void process (float* const* channels, int numChannels, int numSamples, const Loop&) noexcept;
+
     /** Equivalent to calling processFrame() for every frame. */
     void processBlock (float* const* channels, int numChannels, int numSamples) noexcept;
 
@@ -69,6 +83,10 @@ public:
     static constexpr double driveSmoothingSeconds = 0.02;
 
 private:
+    static constexpr int kPiece = 64;
+    void processFrames (float* const* channels, int numChannels, int start, int numSamples, const Loop&) noexcept;
+    bool processPiece (float* const* channels, int numChannels, int start, int numSamples, const Loop&) noexcept;
+
     struct Impl;
     std::unique_ptr<Impl> impl;
 

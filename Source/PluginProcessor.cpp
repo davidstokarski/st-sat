@@ -256,7 +256,7 @@ void StSatProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
         juce::AudioBuffer<float> chunk (ptrs, channels, n);
 
         // Envelope followers: input is fed for this chunk, bands from the previous chunk.
-        for (int e = 0; e < getModConfig().numEnvelopes; ++e)
+        for (int e = 0, num = modMatrix.getConfig().numEnvelopes; e < num; ++e)
         {
             const int src = modMatrix.getEnvelopeInputChoice (e);
             if (src == 0)

@@ -36,7 +36,11 @@ struct BandSettings
         float duck = 0.0f;           // 0..1
         int duckSource = 0;          // 0 self, 1 all bands, 2 input, 3.. band n
         float duckReleaseMs = 250.0f;
+
+        ST_EQUAL_IF_ALL_MEMBERS_ARE (Space)
     } space;
+
+    ST_EQUAL_IF_ALL_MEMBERS_ARE (BandSettings)
 };
 
 /** One band of the multiband engine. Runs at the oversampled rate. */
@@ -64,7 +68,10 @@ public:
     const Saturator& getSaturator() const noexcept { return saturator; }
 
 private:
+    void applySettings() noexcept;
+
     BandSettings settings;
+    bool settingsApplied = false;
     int numCh = 2, maxBlockSize = 0;
     double fs = 96000.0;
 
@@ -76,6 +83,7 @@ private:
     st::dsp::Svf feedbackFilter;
     st::dsp::UpDownCompressor dynamics;
     juce::AudioBuffer<float> dry;
+    juce::AudioBuffer<float> ramps;   // gains that are moving, one value per sample
 
     st::dsp::LinearSmoother feedbackGain, wet, gainL, gainR, bypassMix, audibleGain, spreadL, spreadR;
 
@@ -106,6 +114,8 @@ public:
         st::dsp::Crossover::Slope slope = st::dsp::Crossover::Slope::db24;
         int qualityIndex = 1;   // 0..3 -> 1x..8x
         float inputGainDb = 0.0f, outputGainDb = 0.0f, mix = 1.0f, outputPan = 0.0f;
+
+        ST_EQUAL_IF_ALL_MEMBERS_ARE (GlobalSettings)
     };
 
     void prepare (double sampleRate, int maxBlockSize, int numChannels);
@@ -136,6 +146,7 @@ public:
 
 private:
     GlobalSettings global;
+    bool globalApplied = false;
     std::array<BandSettings, kMaxBands> bandSettings;
     std::array<BandProcessor, kMaxBands> bands;
 
@@ -143,7 +154,7 @@ private:
     st::dsp::Crossover crossover;
     st::dsp::DelayLine dryDelay;
     std::array<juce::AudioBuffer<float>, st::dsp::Crossover::kMaxBands> bandBuffers;
-    juce::AudioBuffer<float> osInput, dryBuffer;
+    juce::AudioBuffer<float> osInput, dryBuffer, ramps;
 
     st::dsp::LinearSmoother inGain, outGain, mixSmoother, panL, panR;
     double baseRate = 48000.0;

@@ -21,6 +21,8 @@ void BandProcessor::prepare (double rate, int maxBlock, int channels, int factor
     feedbackFilter.setParameters (st::dsp::SvfMode::bandPass, settings.feedbackHz, 2.2);
     dynamics.prepare (fs, maxBlock, numCh);
     dry.setSize (numCh, maxBlock, false, false, true);
+    ramps.setSize (4, maxBlock, false, false, true);
+    settingsApplied = false;
 
     for (auto* s : { &feedbackGain, &wet, &gainL, &gainR, &bypassMix, &audibleGain, &spreadL, &spreadR })
         s->prepare (fs, 25.0);
@@ -67,7 +69,15 @@ void BandProcessor::reset()
 
 void BandProcessor::setSettings (const BandSettings& s) noexcept
 {
+    if (settingsApplied && s == settings) return;   // called for every chunk: nothing below needs doing while nothing moves
     settings = s;
+    settingsApplied = true;
+    applySettings();
+}
+
+void BandProcessor::applySettings() noexcept
+{
+    const auto& s = settings;
 
     saturator.setStyle (s.style);
     saturator.setDrive (s.driveDb);
@@ -168,32 +178,38 @@ void BandProcessor::processActiveChannels (juce::AudioBuffer<float>& band, int n
     const bool spread = numActive == 2;
     const bool undoSpread = settings.autoGain;
 
-    float frame[2];
-    for (int i = 0; i < n; ++i)
+    Saturator::Loop loop;
+    loop.filter = &feedbackFilter;
+    loop.state = feedbackState.data();
+    loop.undoPreGain = undoSpread;
+    if (feedbackGain.isSmoothing() || ! juce::exactlyEqual (feedbackGain.getCurrent(), 0.0f))
     {
-        const float fbg = feedbackGain.getNext();
-        const float sg[2] = { spreadL.getNext(), spreadR.getNext() };
-        for (int c = 0; c < numActive; ++c)
-            frame[c] = (ch[c][i] + fbg * feedbackState[(size_t) c]) * (spread ? sg[c] : 1.0f);
-
-        saturator.processFrame (frame, numActive);
-
-        if (spread && undoSpread)
-            for (int c = 0; c < numActive; ++c)
-                frame[c] /= sg[c];
-
-        for (int c = 0; c < numActive; ++c)
-        {
-            feedbackState[(size_t) c] = st::dsp::flushDenormal (feedbackFilter.processSample (c, frame[c]));
-            ch[c][i] = frame[c];
-        }
+        feedbackGain.fillRamp (ramps.getWritePointer (0), n);
+        loop.gain = ramps.getReadPointer (0);
     }
+    const bool spreads = spreadL.isSmoothing() || spreadR.isSmoothing() || ! juce::exactlyEqual (spreadL.getCurrent(), 1.0f)
+                         || ! juce::exactlyEqual (spreadR.getCurrent(), 1.0f);
+    if (spread && spreads)
+    {
+        spreadL.fillRamp (ramps.getWritePointer (1), n);
+        spreadR.fillRamp (ramps.getWritePointer (2), n);
+        loop.preGain[0] = ramps.getReadPointer (1);
+        loop.preGain[1] = ramps.getReadPointer (2);
+    }
+    else
+    {
+        spreadL.skip (n);
+        spreadR.skip (n);
+    }
+    saturator.process (ch, numActive, n, loop);
 
     // Tone tilt after the saturator (outside the feedback loop).
     if (toneActive)
-        for (int c = 0; c < numActive; ++c)
-            for (auto& f : toneEq)
-                f.process (ch[c], n, c);
+        for (auto& f : toneEq)
+        {
+            if (numActive > 1) f.process (ch[0], ch[1], n);
+            else               f.process (ch[0], n, 0);
+        }
 
     if (dynActive && settings.dynPosition == DynamicsPosition::post)
         dynamics.process (view, n);
@@ -239,15 +255,16 @@ void BandProcessor::process (juce::AudioBuffer<float>& band, int n) noexcept
         }
 
         // Band mix (in the processing domain), then back to L/R.
-        for (int i = 0; i < n; ++i)
+        const bool wetMoves = wet.isSmoothing();
+        const float wetNow = wet.getCurrent();
+        const float* ws = ramps.getReadPointer (0);
+        if (wetMoves) wet.fillRamp (ramps.getWritePointer (0), n);
+        for (int c = 0; c < channels; ++c)
         {
-            const float w = wet.getNext();
-            for (int c = 0; c < channels; ++c)
-            {
-                float* x = band.getWritePointer (c);
-                const float d = dry.getSample (c, i);
-                x[i] = d + w * (x[i] - d);
-            }
+            float* x = band.getWritePointer (c);
+            const float* d = dry.getReadPointer (c);
+            if (wetMoves) for (int i = 0; i < n; ++i) x[i] = d[i] + ws[i] * (x[i] - d[i]);
+            else          for (int i = 0; i < n; ++i) x[i] = d[i] + wetNow * (x[i] - d[i]);
         }
 
         if (mode == ChannelMode::mid || mode == ChannelMode::side)
@@ -269,27 +286,38 @@ void BandProcessor::process (juce::AudioBuffer<float>& band, int n) noexcept
     const float* dr = channels > 1 ? dry.getReadPointer (1) : nullptr;
     float lvl = levelFollower;
 
-    for (int i = 0; i < n; ++i)
+    const bool moves = bypassMix.isSmoothing() || audibleGain.isSmoothing() || gainL.isSmoothing() || gainR.isSmoothing();
+    if (moves)
     {
-        const float bp = bypassMix.getNext();
-        const float a = audibleGain.getNext();
-        const float gl = gainL.getNext(), gr = gainR.getNext();
-
-        float yl = dl[i] + bp * (gl * l[i] - dl[i]);
-        yl *= a;
-        l[i] = yl;
-        float peak = std::abs (yl);
-
-        if (r != nullptr)
-        {
-            float yr = dr[i] + bp * (gr * r[i] - dr[i]);
-            yr *= a;
-            r[i] = yr;
-            peak = juce::jmax (peak, std::abs (yr));
-        }
-
-        lvl = peak > lvl ? peak : lvl * levelCoeff;
+        bypassMix.fillRamp (ramps.getWritePointer (0), n);
+        audibleGain.fillRamp (ramps.getWritePointer (1), n);
+        gainL.fillRamp (ramps.getWritePointer (2), n);
+        gainR.fillRamp (ramps.getWritePointer (3), n);
     }
+    const float bpNow = bypassMix.getCurrent(), aNow = audibleGain.getCurrent();
+    auto finish = [&] (float* x, const float* d, const float* gains, float gain)
+    {
+        const float* bp = ramps.getReadPointer (0);
+        const float* a = ramps.getReadPointer (1);
+        if (moves)
+            for (int i = 0; i < n; ++i) { float y = d[i] + bp[i] * (gains[i] * x[i] - d[i]); y *= a[i]; x[i] = y; }
+        else
+            for (int i = 0; i < n; ++i) { float y = d[i] + bpNow * (gain * x[i] - d[i]); y *= aNow; x[i] = y; }
+    };
+    finish (l, dl, ramps.getReadPointer (2), gainL.getCurrent());
+    if (r != nullptr) finish (r, dr, ramps.getReadPointer (3), gainR.getCurrent());
+    if (r != nullptr)
+        for (int i = 0; i < n; ++i)
+        {
+            const float peak = juce::jmax (std::abs (l[i]), std::abs (r[i]));
+            lvl = peak > lvl ? peak : lvl * levelCoeff;
+        }
+    else
+        for (int i = 0; i < n; ++i)
+        {
+            const float peak = std::abs (l[i]);
+            lvl = peak > lvl ? peak : lvl * levelCoeff;
+        }
 
     levelFollower = st::dsp::flushDenormal (lvl);
     outputLevelDb.store (juce::Decibels::gainToDecibels (levelFollower, -100.0f), std::memory_order_relaxed);
@@ -376,6 +404,7 @@ void Engine::prepare (double sampleRate, int maxBlockSize, int channels)
     for (auto& b : bandBuffers)
         b.setSize (numCh, maxOs, false, false, true);
     osInput.setSize (numCh, maxOs, false, false, true);
+    ramps.setSize (4, maxBlockSize, false, false, true);
 
     for (auto* s : { &inGain, &outGain, &mixSmoother, &panL, &panR })
         s->prepare (sampleRate, 30.0);
@@ -386,6 +415,7 @@ void Engine::prepare (double sampleRate, int maxBlockSize, int channels)
     panR.setCurrentAndTarget (1.0f);
 
     currentFactor = -1;
+    globalApplied = false;
     setQuality (global.qualityIndex);
     reset();
 }
@@ -397,6 +427,7 @@ void Engine::setQuality (int qualityIndex)
     global.qualityIndex = q;
 
     currentFactor = q;
+    globalApplied = false;   // the crossover starts over
     oversampler.setFactorIndex (q);
     dryDelay.setDelay (oversampler.getLatencySamples (q));
 
@@ -424,7 +455,9 @@ void Engine::reset()
 
 void Engine::setGlobal (const GlobalSettings& g) noexcept
 {
+    if (globalApplied && g == global) return;   // called for every chunk
     global = g;
+    globalApplied = true;
 
     crossover.setNumBands (juce::jlimit (1, kMaxBands, g.numBands));
     crossover.setSlope (g.slope);
@@ -467,11 +500,17 @@ void Engine::process (juce::AudioBuffer<float>& buffer, int n) noexcept
     }
 
     // Input gain
-    for (int i = 0; i < n; ++i)
     {
-        const float gIn = inGain.getNext();
+        const bool moves = inGain.isSmoothing();
+        const float now = inGain.getCurrent();
+        const float* ramp = ramps.getReadPointer (0);
+        if (moves) inGain.fillRamp (ramps.getWritePointer (0), n);
         for (int c = 0; c < channels; ++c)
-            buffer.getWritePointer (c)[i] *= gIn;
+        {
+            float* x = buffer.getWritePointer (c);
+            if (moves) for (int i = 0; i < n; ++i) x[i] *= ramp[i];
+            else       for (int i = 0; i < n; ++i) x[i] *= now;
+        }
     }
 
     // Up-sample
@@ -527,18 +566,31 @@ void Engine::process (juce::AudioBuffer<float>& buffer, int n) noexcept
     oversampler.processDown (block);
 
     // Global mix, output gain & pan
-    for (int i = 0; i < n; ++i)
+    const bool moves = mixSmoother.isSmoothing() || outGain.isSmoothing() || panL.isSmoothing() || panR.isSmoothing();
+    if (moves)
     {
-        const float m = mixSmoother.getNext();
-        const float g = outGain.getNext();
-        const float pl = panL.getNext(), pr = panR.getNext();
-
-        for (int c = 0; c < channels; ++c)
+        mixSmoother.fillRamp (ramps.getWritePointer (0), n);
+        outGain.fillRamp (ramps.getWritePointer (1), n);
+        panL.fillRamp (ramps.getWritePointer (2), n);
+        panR.fillRamp (ramps.getWritePointer (3), n);
+    }
+    for (int c = 0; c < channels; ++c)
+    {
+        float* x = buffer.getWritePointer (c);
+        const float* d = dryBuffer.getReadPointer (c);
+        if (moves)
         {
-            float* x = buffer.getWritePointer (c);
-            const float d = dryBuffer.getSample (c, i);
-            const float pg = channels == 2 ? (c == 0 ? pl : pr) : 1.0f;
-            x[i] = (d + m * (x[i] - d)) * g * pg;
+            const float* m = ramps.getReadPointer (0);
+            const float* g = ramps.getReadPointer (1);
+            const float* p = ramps.getReadPointer (2 + c);
+            if (channels == 2) for (int i = 0; i < n; ++i) x[i] = (d[i] + m[i] * (x[i] - d[i])) * g[i] * p[i];
+            else               for (int i = 0; i < n; ++i) x[i] = (d[i] + m[i] * (x[i] - d[i])) * g[i];
+        }
+        else
+        {
+            const float m = mixSmoother.getCurrent(), g = outGain.getCurrent();
+            const float p = channels == 2 ? (c == 0 ? panL : panR).getCurrent() : 1.0f;
+            for (int i = 0; i < n; ++i) x[i] = (d[i] + m * (x[i] - d[i])) * g * p;
         }
     }
 

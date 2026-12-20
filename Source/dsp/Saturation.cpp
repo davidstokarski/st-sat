@@ -114,6 +114,20 @@ struct Saturator::Impl
             return 1.0f;
         return dbToGain (calib::kUnityTrimDb[s] + autoMix * autoGainDb (s, dB));
     }
+
+    /** styleGain() while nothing moves: worked out once. */
+    float settledGain (int s, float dB, bool bypass) noexcept
+    {
+        if (s != gainStyle || ! juce::exactlyEqual (dB, gainDrive) || ! juce::exactlyEqual (autoMix, gainMix) || bypass != gainBypass)
+        {
+            gainStyle = s; gainDrive = dB; gainMix = autoMix; gainBypass = bypass;
+            gainValue = styleGain (s, dB, bypass);
+        }
+        return gainValue;
+    }
+    int gainStyle = -1;
+    float gainDrive = 0.0f, gainMix = 0.0f, gainValue = 1.0f;
+    bool gainBypass = false;
 };
 
 Saturator::Saturator() : impl (std::make_unique<Impl>()) {}
@@ -278,6 +292,212 @@ void Saturator::processFrame (float* frame, int numChannels) noexcept
             d.fading = false;
             d.fadePos = 0.0f;
         }
+    }
+}
+
+//==============================================================================
+/** One frame at a time: while a style fades in, and after garbage came out of a piece. */
+void Saturator::processFrames (float* const* ch, int numActive, int start, int n, const Loop& loop) noexcept
+{
+    float frame[2];
+    for (int i = start; i < start + n; ++i)
+    {
+        for (int c = 0; c < numActive; ++c)
+        {
+            const float back = loop.gain != nullptr ? loop.gain[i] : 0.0f, pre = loop.preGain[c] != nullptr ? loop.preGain[c][i] : 1.0f;
+            frame[c] = (ch[c][i] + back * loop.state[c]) * pre;
+        }
+
+        processFrame (frame, numActive);
+
+        for (int c = 0; c < numActive; ++c)
+        {
+            if (loop.undoPreGain && loop.preGain[c] != nullptr) frame[c] /= loop.preGain[c][i];
+            loop.state[c] = st::dsp::flushDenormal (loop.filter->processSample (c, frame[c]));
+            ch[c][i] = frame[c];
+        }
+    }
+}
+
+namespace
+{
+    /** What one piece reads; the states go in and out by value, so that the sample loop keeps them in registers. */
+    struct PieceInput
+    {
+        const float* in[2];
+        const float* back;              // feedback per sample (closed loop only)
+        const float* pre[2];            // gain into the saturator, or nullptr
+        bool undoPre;
+        const detail::FrameCtx* ctx;    // one per sample (ctxStep 1) or one for all of them (0)
+        const float* gain;              // the same for the gain after the style
+        int step, n;
+        float antiDenormal;
+    };
+    struct PieceState
+    {
+        st::dsp::Double2 dcG, dcS;      // final DC removal
+        st::dsp::SvfPair filter;
+        float fed[2];
+    };
+
+    template <typename Style, bool closed, int chans, bool preGain>
+    bool runPiece (Style& left, Style& right, const PieceInput& p, PieceState& state, float* const* out) noexcept
+    {
+        using namespace st::dsp;
+        Style a = left, b = right;
+        auto s = state;
+        float ad = p.antiDenormal, fed0 = s.fed[0], fed1 = s.fed[1];
+        bool ok = true;
+        Double2 last = pair (0.0);
+
+        for (int i = 0; i < p.n; ++i, ad = -ad)
+        {
+            const auto& c = p.ctx[i * p.step];
+            const float g = p.gain[i * p.step];
+
+            float x0 = p.in[0][i], x1 = chans > 1 ? p.in[1][i] : 0.0f;
+            if constexpr (closed)
+            {
+                x0 = x0 + p.back[i] * fed0;
+                if constexpr (chans > 1) x1 = x1 + p.back[i] * fed1;
+            }
+            if constexpr (preGain) { x0 *= p.pre[0][i]; x1 *= p.pre[1][i]; }
+
+            const float y0 = a.process (x0 + ad, c) * g;
+            float y1 = 0.0f;
+            if constexpr (chans > 1) y1 = b.process (x1 + ad, c) * g;
+
+            const Double2 y = pair ((double) y0, (double) y1);
+            const Double2 v = (y - s.dcS) * s.dcG;
+            const Double2 low = v + s.dcS;
+            s.dcS = low + v;
+            Double2 clean = roundToFloat (y - low);
+
+            const float c0 = (float) first (clean), c1 = (float) second (clean);
+            ok = ok & (std::abs (c0) < 1.0e3f) & (std::abs (c1) < 1.0e3f);   // also false for NaN
+            if constexpr (preGain)
+                if (p.undoPre) clean = pair ((double) ((float) first (clean) / p.pre[0][i]), (double) ((float) second (clean) / p.pre[1][i]));
+
+            last = s.filter.tick (clean);
+            if constexpr (closed)
+            {
+                fed0 = flushDenormal ((float) first (last));
+                fed1 = flushDenormal ((float) second (last));
+            }
+            out[0][i] = (float) first (clean);
+            if constexpr (chans > 1) out[1][i] = (float) second (clean);
+        }
+        if (! ok) return false;
+
+        s.fed[0] = flushDenormal ((float) first (last));
+        s.fed[1] = flushDenormal ((float) second (last));
+        state = s;
+        left = a;
+        if constexpr (chans > 1) right = b;
+        return true;
+    }
+}
+
+/** Up to kPiece samples of one settled style. False (and nothing has changed) if garbage came out. */
+bool Saturator::processPiece (float* const* ch, int numActive, int start, int n, const Loop& loop) noexcept
+{
+    auto& d = *impl;
+    detail::FrameCtx ctx[kPiece];
+    float gain[kPiece];
+
+    // --- drive & auto-gain smoothing
+    const bool bypass = calibrationBypass.load (std::memory_order_relaxed);
+    const double target = targetDriveDb.load (std::memory_order_relaxed);
+    const float autoTarget = autoGain.load (std::memory_order_relaxed) ? 1.0f : 0.0f;
+    const bool driveMoves = std::abs (target - d.driveDb) > 0.0, autoMoves = std::abs (autoTarget - d.autoMix) > 0.0f;
+    const bool moves = driveMoves || autoMoves;
+    double driveDb = d.driveDb;
+    float autoMix = d.autoMix;
+    if (moves)
+    {
+        float mix[kPiece];
+        uint32_t version = d.ctx.version;
+        for (int i = 0; i < n; ++i)
+        {
+            if (const double diff = target - driveDb; std::abs (diff) > 0.0)
+            {
+                driveDb = std::abs (diff) < 1.0e-4 ? target : driveDb + diff * d.driveCoef;
+                ++version;
+            }
+            if (const float diff = autoTarget - autoMix; std::abs (diff) > 0.0f)
+                autoMix = std::abs (diff) < 1.0e-5f ? autoTarget : autoMix + diff * d.autoCoef;
+            ctx[i].dB = (float) driveDb;
+            ctx[i].version = version;
+            mix[i] = autoMix;
+        }
+        for (int i = 0; i < n; ++i)
+        {
+            ctx[i].G = st::dsp::quickDbToGain (ctx[i].dB);
+            ctx[i].t = juce::jlimit (0.0f, 1.0f, ctx[i].dB / Saturator::maxDriveDb);
+            gain[i] = bypass ? 0.0f : calib::kUnityTrimDb[d.current] + mix[i] * autoGainDb (d.current, ctx[i].dB);
+        }
+        for (int i = 0; i < n; ++i) gain[i] = st::dsp::quickDbToGain (gain[i]);
+    }
+    else
+    {
+        ctx[0] = d.ctx;
+        gain[0] = d.settledGain (d.current, d.ctx.dB, bypass);
+    }
+
+    auto& f0 = d.dcBlock[0];
+    auto& f1 = d.dcBlock[numActive > 1 ? 1 : 0];
+    PieceState state { st::dsp::pair (f0.G), st::dsp::pair (f0.s, numActive > 1 ? f1.s : 0.0), st::dsp::SvfPair (*loop.filter), { loop.state[0], numActive > 1 ? loop.state[1] : 0.0f } };
+    const bool pre = numActive > 1 && loop.preGain[0] != nullptr;
+    PieceInput in { { ch[0] + start, numActive > 1 ? ch[1] + start : nullptr },
+                    loop.gain != nullptr ? loop.gain + start : nullptr,
+                    { pre ? loop.preGain[0] + start : nullptr, pre ? loop.preGain[1] + start : nullptr }, loop.undoPreGain,
+                    ctx, gain, moves ? 1 : 0, n, d.antiDenormal };
+    float wet[2][kPiece];
+    float* out[2] = { wet[0], wet[1] };
+
+    auto run = [&] (auto& left, auto& right)
+    {
+        using Style = std::remove_reference_t<decltype (left)>;
+        if (numActive == 1) return in.back != nullptr ? runPiece<Style, true, 1, false> (left, right, in, state, out)
+                                                      : runPiece<Style, false, 1, false> (left, right, in, state, out);
+        if (pre)            return in.back != nullptr ? runPiece<Style, true, 2, true> (left, right, in, state, out)
+                                                      : runPiece<Style, false, 2, true> (left, right, in, state, out);
+        return in.back != nullptr ? runPiece<Style, true, 2, false> (left, right, in, state, out)
+                                  : runPiece<Style, false, 2, false> (left, right, in, state, out);
+    };
+    if (! d.banks[0].withBoth (d.current, d.banks[numActive > 1 ? 1 : 0], run)) return false;
+
+    f0.s = st::dsp::first (state.dcS);
+    if (numActive > 1) f1.s = st::dsp::second (state.dcS);
+    state.filter.store (*loop.filter, numActive);
+    for (int c = 0; c < numActive; ++c)
+    {
+        loop.state[c] = state.fed[c];
+        std::copy (wet[c], wet[c] + n, ch[c] + start);
+    }
+    if (moves)
+    {
+        d.driveDb = driveDb;
+        d.autoMix = autoMix;
+        if (driveMoves) d.ctx = ctx[n - 1];
+    }
+    if (n & 1) d.antiDenormal = -d.antiDenormal;
+    return true;
+}
+
+void Saturator::process (float* const* channels, int numChannels, int numSamples, const Loop& loop) noexcept
+{
+    auto& d = *impl;
+    const int n = juce::jmin (numChannels, d.numChannels, 2);
+    if (n <= 0) return;
+    for (int start = 0; start < numSamples;)
+    {
+        // a new style, or one that is fading in: frame by frame until it has arrived
+        const bool settled = ! d.fading && requestedStyle.load (std::memory_order_relaxed) == d.current
+                             && oversamplingFactor.load (std::memory_order_relaxed) == d.osFactor;
+        const int len = settled ? juce::jmin ((int) kPiece, numSamples - start) : 1;
+        if (! settled || ! processPiece (channels, n, start, len, loop)) processFrames (channels, n, start, len, loop);
+        start += len;
     }
 }
 
