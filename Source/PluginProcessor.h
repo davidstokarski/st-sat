@@ -84,14 +84,15 @@ private:
     // Base-rate band signals for envelope followers
     std::array<juce::AudioBuffer<float>, stsat::kMaxBands> bandEnvBuffers;
     std::array<int, stsat::kMaxBands> bandEnvCount {};
-    bool prepared = false;
+    st::params::ChangeWatcher watcher { apvts };
+    std::atomic<bool> prepared { false };
 
     void parameterChanged (const juce::String&, float) override { triggerAsyncUpdate(); }
     void handleAsyncUpdate() override { applyQualityChange(); }
 
     float value (const MRef&) const noexcept;
     void bind (MRef&, const juce::String& id);
-    void updateEngineSettings() noexcept;
+    void updateEngineSettings (bool modActive, bool tapping) noexcept;
     void pushTap (std::array<st::AnalyzerSource, 2>&, const juce::AudioBuffer<float>&, int channels, int numSamples) noexcept;
 
     void copyBand (int from, int to);

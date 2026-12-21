@@ -37,6 +37,8 @@ void BandProcessor::prepare (double rate, int maxBlock, int channels, int factor
     audibleGain.setCurrentAndTarget (settings.audible);
 
     levelCoeff = (float) std::exp (-1.0 / (fs * 0.08));
+    levelCoeffBlockN = maxBlock;
+    levelCoeffBlock = (float) std::exp (-(double) maxBlock / (fs * 0.08));
 
     reverb.prepare (fs, juce::jmax (1, factor), maxBlock);
     spaceComp.prepare (fs, maxBlock, 2);
@@ -70,47 +72,65 @@ void BandProcessor::reset()
 void BandProcessor::setSettings (const BandSettings& s) noexcept
 {
     if (settingsApplied && s == settings) return;   // called for every chunk: nothing below needs doing while nothing moves
+    const BandSettings prev = settings;
+    const bool hadPrev = settingsApplied;
     settings = s;
     settingsApplied = true;
-    applySettings();
+    applySettings (hadPrev ? &prev : nullptr);
 }
 
-void BandProcessor::applySettings() noexcept
+void BandProcessor::applySettings (const BandSettings* prev) noexcept
 {
     const auto& s = settings;
+    using juce::exactlyEqual;
 
-    saturator.setStyle (s.style);
-    saturator.setDrive (s.driveDb);
-    saturator.setAutoGain (s.autoGain);
-    updateTone();
-    feedbackFilter.setParameters (st::dsp::SvfMode::bandPass, juce::jlimit (20.0, fs * 0.45, (double) s.feedbackHz), 2.2);
+    if (prev == nullptr || s.style != prev->style)            saturator.setStyle (s.style);
+    if (prev == nullptr || ! exactlyEqual (s.driveDb, prev->driveDb)) saturator.setDrive (s.driveDb);
+    if (prev == nullptr || s.autoGain != prev->autoGain)      saturator.setAutoGain (s.autoGain);
+    if (prev == nullptr || s.toneDb != prev->toneDb)          updateTone();
+    if (prev == nullptr || ! exactlyEqual (s.feedbackHz, prev->feedbackHz))
+        feedbackFilter.setParameters (st::dsp::SvfMode::bandPass, juce::jlimit (20.0, fs * 0.45, (double) s.feedbackHz), 2.2);
 
     // Feedback: perceptually scaled, stays below self-oscillation runaway (the saturator bounds it anyway).
-    feedbackGain.setTarget (0.92f * std::pow (s.feedback, 0.7f));
-    spreadL.setTarget (juce::Decibels::decibelsToGain (-0.5f * s.driveSpreadDb));
-    spreadR.setTarget (juce::Decibels::decibelsToGain (0.5f * s.driveSpreadDb));
-    wet.setTarget (s.mix);
-    bypassMix.setTarget (s.bypass ? 0.0f : 1.0f);
-    audibleGain.setTarget (s.audible);
+    if (prev == nullptr || ! exactlyEqual (s.feedback, prev->feedback))
+        feedbackGain.setTarget (s.feedback > 0.0f ? 0.92f * std::pow (s.feedback, 0.7f) : 0.0f);
+    if (prev == nullptr || ! exactlyEqual (s.driveSpreadDb, prev->driveSpreadDb))
+    {
+        spreadL.setTarget (juce::Decibels::decibelsToGain (-0.5f * s.driveSpreadDb));
+        spreadR.setTarget (juce::Decibels::decibelsToGain (0.5f * s.driveSpreadDb));
+    }
+    if (prev == nullptr || ! exactlyEqual (s.mix, prev->mix))         wet.setTarget (s.mix);
+    if (prev == nullptr || s.bypass != prev->bypass)                  bypassMix.setTarget (s.bypass ? 0.0f : 1.0f);
+    if (prev == nullptr || ! exactlyEqual (s.audible, prev->audible)) audibleGain.setTarget (s.audible);
 
-    const float level = juce::Decibels::decibelsToGain (s.levelDb, -100.0f);
-    const float p = juce::jlimit (-1.0f, 1.0f, s.pan);
-    gainL.setTarget (level * (p <= 0.0f ? 1.0f : std::cos (p * juce::MathConstants<float>::halfPi)));
-    gainR.setTarget (level * (p >= 0.0f ? 1.0f : std::cos (-p * juce::MathConstants<float>::halfPi)));
+    if (prev == nullptr || ! exactlyEqual (s.levelDb, prev->levelDb) || ! exactlyEqual (s.pan, prev->pan))
+    {
+        const float level = juce::Decibels::decibelsToGain (s.levelDb, -100.0f);
+        const float p = juce::jlimit (-1.0f, 1.0f, s.pan);
+        gainL.setTarget (level * (p <= 0.0f ? 1.0f : std::cos (p * juce::MathConstants<float>::halfPi)));
+        gainR.setTarget (level * (p >= 0.0f ? 1.0f : std::cos (-p * juce::MathConstants<float>::halfPi)));
+    }
 
-    st::dsp::UpDownCompressor::Params dp;
-    dp.depth = s.dynamics;
-    dp.upThresholdDb = s.upThresholdDb;
-    dp.upRatio = s.upRatio;
-    dp.downThresholdDb = s.downThresholdDb;
-    dp.downRatio = s.downRatio;
-    dp.attackMs = s.attackMs;
-    dp.releaseMs = s.releaseMs;
-    dp.kneeDb = 6.0f;
-    dp.stereoLink = 1.0f;
-    dp.rmsBlend = 0.5f;
-    dynamics.setParams (dp);
+    if (prev == nullptr || ! exactlyEqual (s.dynamics, prev->dynamics)
+        || ! exactlyEqual (s.upThresholdDb, prev->upThresholdDb) || ! exactlyEqual (s.upRatio, prev->upRatio)
+        || ! exactlyEqual (s.downThresholdDb, prev->downThresholdDb) || ! exactlyEqual (s.downRatio, prev->downRatio)
+        || ! exactlyEqual (s.attackMs, prev->attackMs) || ! exactlyEqual (s.releaseMs, prev->releaseMs))
+    {
+        st::dsp::UpDownCompressor::Params dp;
+        dp.depth = s.dynamics;
+        dp.upThresholdDb = s.upThresholdDb;
+        dp.upRatio = s.upRatio;
+        dp.downThresholdDb = s.downThresholdDb;
+        dp.downRatio = s.downRatio;
+        dp.attackMs = s.attackMs;
+        dp.releaseMs = s.releaseMs;
+        dp.kneeDb = 6.0f;
+        dp.stereoLink = 1.0f;
+        dp.rmsBlend = 0.5f;
+        dynamics.setParams (dp);
+    }
 
+    if (prev == nullptr || ! (s.space == prev->space))
     {
         st::dsp::Reverb::Params rp;
         rp.type = (st::dsp::Reverb::Type) juce::jlimit (0, 7, s.space.type);
@@ -147,17 +167,22 @@ void BandProcessor::applySettings() noexcept
 
 void BandProcessor::updateTone()
 {
-    toneActive = false;
+    bool anyActive = false;
     for (int k = 0; k < 4; ++k)
     {
         const float db = settings.toneDb[(size_t) k];
-        toneActive |= std::abs (db) > 0.01f;
+        if (std::abs (db) > 0.01f)
+        {
+            anyActive = true;
+            toneMask |= (uint8_t) (1u << k);
+        }
         if (std::abs (db - toneApplied[(size_t) k]) < 0.005f) continue;
         toneApplied[(size_t) k] = db;
         const auto type = k == 0 ? st::dsp::BiquadType::lowShelf : (k == 3 ? st::dsp::BiquadType::highShelf : st::dsp::BiquadType::peak);
         const double f = juce::jmin ((double) defaults::toneFreq[k], fs * 0.4);
         toneEq[(size_t) k].setParameters (type, fs, f, defaults::toneQ[k], db);
     }
+    if (! anyActive) toneMask = 0;
 }
 
 void BandProcessor::processActiveChannels (juce::AudioBuffer<float>& band, int n, int firstCh, int numActive) noexcept
@@ -203,13 +228,14 @@ void BandProcessor::processActiveChannels (juce::AudioBuffer<float>& band, int n
     }
     saturator.process (ch, numActive, n, loop);
 
-    // Tone tilt after the saturator (outside the feedback loop).
-    if (toneActive)
-        for (auto& f : toneEq)
-        {
-            if (numActive > 1) f.process (ch[0], ch[1], n);
-            else               f.process (ch[0], n, 0);
-        }
+    // Tone tilt after the saturator (outside the feedback loop): only run non-zero bands.
+    if (toneMask != 0)
+        for (int k = 0; k < 4; ++k)
+            if (toneMask & (1u << k))
+            {
+                if (numActive > 1) toneEq[(size_t) k].process (ch[0], ch[1], n);
+                else               toneEq[(size_t) k].process (ch[0], n, 0);
+            }
 
     if (dynActive && settings.dynPosition == DynamicsPosition::post)
         dynamics.process (view, n);
@@ -227,23 +253,35 @@ void BandProcessor::processActiveChannels (juce::AudioBuffer<float>& band, int n
 
 void BandProcessor::process (juce::AudioBuffer<float>& band, int n) noexcept
 {
+    using namespace st::dsp;
     const int channels = juce::jmin (numCh, band.getNumChannels());
-
-    // Keep the unprocessed band for band-mix / bypass crossfades.
-    for (int c = 0; c < channels; ++c)
-        dry.copyFrom (c, 0, band, c, 0, n);
+    if (channels <= 0 || n <= 0) return;
 
     const bool fullyBypassed = ! bypassMix.isSmoothing() && bypassMix.getCurrent() <= 0.0f;
+    const bool wetMoves = wet.isSmoothing();
+    const float wetNow = wet.getCurrent();
+    const bool wetUnity = ! wetMoves && juce::exactlyEqual (wetNow, 1.0f);
+    const bool bpMoves = bypassMix.isSmoothing();
+    const float bpNow = bypassMix.getCurrent();
+    const bool bpUnity = ! bpMoves && juce::exactlyEqual (bpNow, 1.0f);
+    const bool needDry = ! wetUnity || ! bpUnity;
+
+    // Keep the unprocessed band ONLY when band-mix or bypass crossfade actually reads it.
+    if (needDry)
+        for (int c = 0; c < channels; ++c)
+            dry.copyFrom (c, 0, band, c, 0, n);
 
     if (! fullyBypassed)
     {
         const bool stereo = channels == 2;
         const auto mode = stereo ? settings.channels : ChannelMode::stereo;
+        const bool isMS = mode == ChannelMode::mid || mode == ChannelMode::side;
 
-        if (mode == ChannelMode::mid || mode == ChannelMode::side)
-            st::dsp::encodeMidSide (band.getWritePointer (0), band.getWritePointer (1), n);
-        if (mode == ChannelMode::mid || mode == ChannelMode::side)
-            st::dsp::encodeMidSide (dry.getWritePointer (0), dry.getWritePointer (1), n);
+        if (isMS)
+        {
+            encodeMidSide (band.getWritePointer (0), band.getWritePointer (1), n);
+            if (! wetUnity) encodeMidSide (dry.getWritePointer (0), dry.getWritePointer (1), n);
+        }
 
         switch (mode)
         {
@@ -255,22 +293,42 @@ void BandProcessor::process (juce::AudioBuffer<float>& band, int n) noexcept
         }
 
         // Band mix (in the processing domain), then back to L/R.
-        const bool wetMoves = wet.isSmoothing();
-        const float wetNow = wet.getCurrent();
-        const float* ws = ramps.getReadPointer (0);
-        if (wetMoves) wet.fillRamp (ramps.getWritePointer (0), n);
-        for (int c = 0; c < channels; ++c)
+        if (! wetUnity)
         {
-            float* x = band.getWritePointer (c);
-            const float* d = dry.getReadPointer (c);
-            if (wetMoves) for (int i = 0; i < n; ++i) x[i] = d[i] + ws[i] * (x[i] - d[i]);
-            else          for (int i = 0; i < n; ++i) x[i] = d[i] + wetNow * (x[i] - d[i]);
+            const float* ws = ramps.getReadPointer (0);
+            if (wetMoves) wet.fillRamp (ramps.getWritePointer (0), n);
+            for (int c = 0; c < channels; ++c)
+            {
+                float* x = band.getWritePointer (c);
+                const float* d = dry.getReadPointer (c);
+                if (wetMoves)
+                {
+                    int i = 0;
+                    for (; i + 4 <= n; i += 4)
+                    {
+                        const Float4 dv = load4 (d + i);
+                        store4 (x + i, dv + load4 (ws + i) * (load4 (x + i) - dv));
+                    }
+                    for (; i < n; ++i) x[i] = d[i] + ws[i] * (x[i] - d[i]);
+                }
+                else
+                {
+                    const Float4 vw = four (wetNow);
+                    int i = 0;
+                    for (; i + 4 <= n; i += 4)
+                    {
+                        const Float4 dv = load4 (d + i);
+                        store4 (x + i, dv + vw * (load4 (x + i) - dv));
+                    }
+                    for (; i < n; ++i) x[i] = d[i] + wetNow * (x[i] - d[i]);
+                }
+            }
         }
 
-        if (mode == ChannelMode::mid || mode == ChannelMode::side)
+        if (isMS)
         {
-            st::dsp::decodeMidSide (band.getWritePointer (0), band.getWritePointer (1), n);
-            st::dsp::decodeMidSide (dry.getWritePointer (0), dry.getWritePointer (1), n);
+            decodeMidSide (band.getWritePointer (0), band.getWritePointer (1), n);
+            if (! wetUnity && ! bpUnity) decodeMidSide (dry.getWritePointer (0), dry.getWritePointer (1), n);
         }
     }
     else
@@ -284,43 +342,77 @@ void BandProcessor::process (juce::AudioBuffer<float>& band, int n) noexcept
     float* r = channels > 1 ? band.getWritePointer (1) : nullptr;
     const float* dl = dry.getReadPointer (0);
     const float* dr = channels > 1 ? dry.getReadPointer (1) : nullptr;
-    float lvl = levelFollower;
 
-    const bool moves = bypassMix.isSmoothing() || audibleGain.isSmoothing() || gainL.isSmoothing() || gainR.isSmoothing();
+    const bool moves = bpMoves || audibleGain.isSmoothing() || gainL.isSmoothing() || gainR.isSmoothing();
     if (moves)
     {
         bypassMix.fillRamp (ramps.getWritePointer (0), n);
         audibleGain.fillRamp (ramps.getWritePointer (1), n);
         gainL.fillRamp (ramps.getWritePointer (2), n);
         gainR.fillRamp (ramps.getWritePointer (3), n);
-    }
-    const float bpNow = bypassMix.getCurrent(), aNow = audibleGain.getCurrent();
-    auto finish = [&] (float* x, const float* d, const float* gains, float gain)
-    {
         const float* bp = ramps.getReadPointer (0);
         const float* a = ramps.getReadPointer (1);
-        if (moves)
-            for (int i = 0; i < n; ++i) { float y = d[i] + bp[i] * (gains[i] * x[i] - d[i]); y *= a[i]; x[i] = y; }
-        else
-            for (int i = 0; i < n; ++i) { float y = d[i] + bpNow * (gain * x[i] - d[i]); y *= aNow; x[i] = y; }
-    };
-    finish (l, dl, ramps.getReadPointer (2), gainL.getCurrent());
-    if (r != nullptr) finish (r, dr, ramps.getReadPointer (3), gainR.getCurrent());
-    if (r != nullptr)
-        for (int i = 0; i < n; ++i)
+        auto finishMoving = [&] (float* x, const float* d, const float* gains)
         {
-            const float peak = juce::jmax (std::abs (l[i]), std::abs (r[i]));
-            lvl = peak > lvl ? peak : lvl * levelCoeff;
-        }
+            int i = 0;
+            for (; i + 4 <= n; i += 4)
+            {
+                const Float4 dv = load4 (d + i);
+                store4 (x + i, (dv + load4 (bp + i) * (load4 (gains + i) * load4 (x + i) - dv)) * load4 (a + i));
+            }
+            for (; i < n; ++i) x[i] = (d[i] + bp[i] * (gains[i] * x[i] - d[i])) * a[i];
+        };
+        finishMoving (l, dl, ramps.getReadPointer (2));
+        if (r != nullptr) finishMoving (r, dr, ramps.getReadPointer (3));
+    }
     else
-        for (int i = 0; i < n; ++i)
+    {
+        const float aNow = audibleGain.getCurrent();
+        auto finishSteady = [&] (float* x, const float* d, float gain)
         {
-            const float peak = std::abs (l[i]);
-            lvl = peak > lvl ? peak : lvl * levelCoeff;
-        }
+            if (bpUnity)
+            {
+                const float tot = gain * aNow;
+                if (juce::exactlyEqual (tot, 1.0f)) return;
+                if (juce::exactlyEqual (tot, 0.0f)) { std::fill (x, x + n, 0.0f); return; }
+                const Float4 vt = four (tot);
+                int i = 0;
+                for (; i + 4 <= n; i += 4) store4 (x + i, load4 (x + i) * vt);
+                for (; i < n; ++i) x[i] *= tot;
+            }
+            else if (bpNow <= 0.0f)
+            {
+                if (juce::exactlyEqual (aNow, 1.0f)) std::copy (d, d + n, x);
+                else if (juce::exactlyEqual (aNow, 0.0f)) std::fill (x, x + n, 0.0f);
+                else
+                {
+                    const Float4 va = four (aNow);
+                    int i = 0;
+                    for (; i + 4 <= n; i += 4) store4 (x + i, load4 (d + i) * va);
+                    for (; i < n; ++i) x[i] = d[i] * aNow;
+                }
+            }
+            else
+            {
+                const float gWet = bpNow * gain * aNow;
+                const float gDry = (1.0f - bpNow) * aNow;
+                const Float4 vw = four (gWet), vd = four (gDry);
+                int i = 0;
+                for (; i + 4 <= n; i += 4) store4 (x + i, vd * load4 (d + i) + vw * load4 (x + i));
+                for (; i < n; ++i) x[i] = gDry * d[i] + gWet * x[i];
+            }
+        };
+        finishSteady (l, dl, gainL.getCurrent());
+        if (r != nullptr) finishSteady (r, dr, gainR.getCurrent());
+    }
 
-    levelFollower = st::dsp::flushDenormal (lvl);
-    outputLevelDb.store (juce::Decibels::gainToDecibels (levelFollower, -100.0f), std::memory_order_relaxed);
+    // UI-only level meter: chunk peak + single block exponential decay (eliminates per-sample loop + log10 at 8x OS!)
+    float pk = peakOf (l, n);
+    if (r != nullptr) pk = juce::jmax (pk, peakOf (r, n));
+    const float dec = n == levelCoeffBlockN ? levelCoeffBlock : std::pow (levelCoeff, (float) n);
+    const float lvl = juce::jmax (pk, levelFollower * dec);
+    levelFollower = flushDenormal (lvl);
+    outputLevelDb.store (quickGainToDb (levelFollower, -100.0f), std::memory_order_relaxed);
 }
 
 void BandProcessor::processSpace (juce::AudioBuffer<float>& band, int n, float duckSourcePeak) noexcept
@@ -372,17 +464,62 @@ void BandProcessor::processSpace (juce::AudioBuffer<float>& band, int n, float d
     float* outR = channels > 1 ? band.getWritePointer (1) : nullptr;
     float peak = 0.0f;
 
-    for (int i = 0; i < n; ++i)
+    if (! spaceMix.isSmoothing() && ! duckGain.isSmoothing())
     {
-        const float gn = spaceMix.getNext() * duckGain.getNext() * audible;
-        const float l = wl[i] * gn, r = wr[i] * gn;
-        if (outR != nullptr) { outL[i] += l; outR[i] += r; }
-        else outL[i] += 0.5f * (l + r);
-        peak = juce::jmax (peak, std::abs (l), std::abs (r));
+        using namespace st::dsp;
+        const float gn = spaceMix.getCurrent() * duckGain.getCurrent() * audible;
+        const Float4 vgn = four (gn);
+        Float4 vPk = four (0.0f);
+        int i = 0;
+        if (outR != nullptr)
+        {
+            for (; i + 4 <= n; i += 4)
+            {
+                const Float4 lv = load4 (wl + i) * vgn, rv = load4 (wr + i) * vgn;
+                store4 (outL + i, load4 (outL + i) + lv);
+                store4 (outR + i, load4 (outR + i) + rv);
+                vPk = larger (vPk, larger (magnitude (lv), magnitude (rv)));
+            }
+            peak = largest (vPk);
+            for (; i < n; ++i)
+            {
+                const float l = wl[i] * gn, r = wr[i] * gn;
+                outL[i] += l; outR[i] += r;
+                peak = juce::jmax (peak, std::abs (l), std::abs (r));
+            }
+        }
+        else
+        {
+            const Float4 vHalf = four (0.5f);
+            for (; i + 4 <= n; i += 4)
+            {
+                const Float4 lv = load4 (wl + i) * vgn, rv = load4 (wr + i) * vgn;
+                store4 (outL + i, load4 (outL + i) + (lv + rv) * vHalf);
+                vPk = larger (vPk, larger (magnitude (lv), magnitude (rv)));
+            }
+            peak = largest (vPk);
+            for (; i < n; ++i)
+            {
+                const float l = wl[i] * gn, r = wr[i] * gn;
+                outL[i] += 0.5f * (l + r);
+                peak = juce::jmax (peak, std::abs (l), std::abs (r));
+            }
+        }
+    }
+    else
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            const float gn = spaceMix.getNext() * duckGain.getNext() * audible;
+            const float l = wl[i] * gn, r = wr[i] * gn;
+            if (outR != nullptr) { outL[i] += l; outR[i] += r; }
+            else outL[i] += 0.5f * (l + r);
+            peak = juce::jmax (peak, std::abs (l), std::abs (r));
+        }
     }
 
     spaceLevel = juce::jmax (peak, spaceLevel * 0.97f);
-    spaceLevelDb.store (juce::Decibels::gainToDecibels (spaceLevel, -100.0f), std::memory_order_relaxed);
+    spaceLevelDb.store (st::dsp::quickGainToDb (spaceLevel, -100.0f), std::memory_order_relaxed);
     spaceDuckDb.store (-reductionDb, std::memory_order_relaxed);
 
     if (! wanted && ! spaceMix.isSmoothing() && spaceMix.getCurrent() <= 0.0f)
@@ -396,7 +533,7 @@ void Engine::prepare (double sampleRate, int maxBlockSize, int channels)
     maxBlock = maxBlockSize;
     numCh = juce::jlimit (1, 2, channels);
 
-    oversampler.prepare (sampleRate, maxBlockSize, numCh);
+    oversampler.prepare (sampleRate, maxBlockSize, numCh, 3);
     dryDelay.prepare (numCh, oversampler.getLatencySamples (3) + 64);
     dryBuffer.setSize (numCh, maxBlockSize, false, false, true);
 
@@ -487,83 +624,154 @@ void Engine::setBand (int band, const BandSettings& s) noexcept
 
 void Engine::process (juce::AudioBuffer<float>& buffer, int n) noexcept
 {
-    jassert (n <= maxBlock);
-
+    using namespace st::dsp;
+    n = juce::jmin (n, maxBlock);
     const int channels = juce::jmin (numCh, buffer.getNumChannels());
+    if (channels <= 0 || n <= 0) return;
 
-    // Dry path (latency compensated) for the global mix.
-    for (int c = 0; c < channels; ++c)
-        dryBuffer.copyFrom (c, 0, buffer, c, 0, n);
+    const bool mixUnity = ! mixSmoother.isSmoothing() && juce::exactlyEqual (mixSmoother.getCurrent(), 1.0f);
+    const bool bypassOs = currentFactor == 0;
+    const bool needDry = ! bypassOs || ! mixUnity;
+
+    // Dry path (latency compensated) for the global mix; at 1x with mix=100% there is no latency state to keep warm.
+    if (needDry)
     {
-        juce::AudioBuffer<float> dryView (dryBuffer.getArrayOfWritePointers(), channels, n);
-        dryDelay.process (dryView, n);
+        for (int c = 0; c < channels; ++c)
+            dryBuffer.copyFrom (c, 0, buffer, c, 0, n);
+        if (! bypassOs)
+        {
+            juce::AudioBuffer<float> dryView (dryBuffer.getArrayOfWritePointers(), channels, n);
+            dryDelay.process (dryView, n);
+        }
     }
 
     // Input gain
     {
         const bool moves = inGain.isSmoothing();
         const float now = inGain.getCurrent();
-        const float* ramp = ramps.getReadPointer (0);
-        if (moves) inGain.fillRamp (ramps.getWritePointer (0), n);
-        for (int c = 0; c < channels; ++c)
+        if (moves)
         {
-            float* x = buffer.getWritePointer (c);
-            if (moves) for (int i = 0; i < n; ++i) x[i] *= ramp[i];
-            else       for (int i = 0; i < n; ++i) x[i] *= now;
+            inGain.fillRamp (ramps.getWritePointer (0), n);
+            const float* ramp = ramps.getReadPointer (0);
+            for (int c = 0; c < channels; ++c)
+            {
+                float* x = buffer.getWritePointer (c);
+                int i = 0;
+                for (; i + 4 <= n; i += 4) store4 (x + i, load4 (x + i) * load4 (ramp + i));
+                for (; i < n; ++i) x[i] *= ramp[i];
+            }
+        }
+        else if (! juce::exactlyEqual (now, 1.0f))
+        {
+            const Float4 vn = four (now);
+            for (int c = 0; c < channels; ++c)
+            {
+                float* x = buffer.getWritePointer (c);
+                int i = 0;
+                for (; i + 4 <= n; i += 4) store4 (x + i, load4 (x + i) * vn);
+                for (; i < n; ++i) x[i] *= now;
+            }
         }
     }
 
-    // Up-sample
+    const int active = juce::jlimit (1, kMaxBands, global.numBands);
+    bool anySpace = false, needInputPeak = false;
+    for (int b = 0; b < active; ++b)
+        if (bands[(size_t) b].isSpaceActive())
+        {
+            anySpace = true;
+            if (bands[(size_t) b].getSettings().space.duckSource == 2) needInputPeak = true;
+        }
+
+    // Up-sample (bypass oversampler completely at 1x)
     juce::dsp::AudioBlock<float> block (buffer.getArrayOfWritePointers(), (size_t) channels, (size_t) n);
-    auto up = oversampler.processUp (block);
+    juce::dsp::AudioBlock<float> up = bypassOs ? block : oversampler.processUp (block);
     const int osN = (int) up.getNumSamples();
 
-    for (int c = 0; c < channels; ++c)
-        osInput.copyFrom (c, 0, up.getChannelPointer ((size_t) c), osN);
-
-    juce::AudioBuffer<float> osView (osInput.getArrayOfWritePointers(), channels, osN);
     float inputPeak = 0.0f;
-    for (int c = 0; c < channels; ++c)
-        inputPeak = juce::jmax (inputPeak, osView.getMagnitude (c, 0, osN));
-
-    crossover.process (osView, bandBuffers.data(), osN);
-
-    // Process bands and sum into the up-sampled block.
-    up.clear();
-    const int active = juce::jlimit (1, kMaxBands, global.numBands);
-
-    std::array<float, kMaxBands> bandPeak {};
-    float allPeak = 0.0f;
-
-    for (int b = 0; b < active; ++b)
-    {
-        juce::AudioBuffer<float> bandView (bandBuffers[(size_t) b].getArrayOfWritePointers(), channels, osN);
-        if (onBandSplit) onBandSplit (b, bandView, osN);
-        bands[(size_t) b].process (bandView, osN);
-
+    if (needInputPeak)
         for (int c = 0; c < channels; ++c)
-            bandPeak[(size_t) b] = juce::jmax (bandPeak[(size_t) b], bandView.getMagnitude (c, 0, osN));
-        allPeak = juce::jmax (allPeak, bandPeak[(size_t) b]);
+            inputPeak = juce::jmax (inputPeak, peakOf (up.getChannelPointer ((size_t) c), osN));
+
+    if (active == 1)
+    {
+        // Single-band fast path: process directly in-place on `up` (skips osInput, crossover copy, up.clear & sum!)
+        // Still notify crossover so activeBands/slope state transitions stay identical if numBands later increases.
+        float* upPtrs[2] = { up.getChannelPointer (0), channels > 1 ? up.getChannelPointer (1) : nullptr };
+        juce::AudioBuffer<float> bandView (upPtrs, channels, osN);
+        crossover.process (bandView, &bandView, osN);
+        if (onBandSplit && (wantBandSplitMask & 1u)) onBandSplit (0, bandView, osN);
+        bands[0].process (bandView, osN);
+        if (anySpace)
+        {
+            const int src = bands[0].getSettings().space.duckSource;
+            float duckLevel = 0.0f;
+            if (src == 2) duckLevel = inputPeak;
+            else if (src <= 1 || src == 3)
+            {
+                for (int c = 0; c < channels; ++c)
+                    duckLevel = juce::jmax (duckLevel, peakOf (upPtrs[c], osN));
+            }
+            bands[0].processSpace (bandView, osN, duckLevel);
+        }
     }
-
-    // Space (per-band reverb) + ducking, then sum.
-    for (int b = 0; b < active; ++b)
+    else
     {
-        juce::AudioBuffer<float> bandView (bandBuffers[(size_t) b].getArrayOfWritePointers(), channels, osN);
-        const int src = bands[(size_t) b].getSettings().space.duckSource;
-        float duckLevel = bandPeak[(size_t) b];
-        if (src == 1) duckLevel = allPeak;
-        else if (src == 2) duckLevel = inputPeak;
-        else if (src >= 3) duckLevel = (src - 3) < active ? bandPeak[(size_t) (src - 3)] : 0.0f;
-
-        bands[(size_t) b].processSpace (bandView, osN, duckLevel);
-
         for (int c = 0; c < channels; ++c)
-            juce::FloatVectorOperations::add (up.getChannelPointer ((size_t) c), bandView.getReadPointer (c), osN);
+            osInput.copyFrom (c, 0, up.getChannelPointer ((size_t) c), osN);
+        juce::AudioBuffer<float> osView (osInput.getArrayOfWritePointers(), channels, osN);
+        crossover.process (osView, bandBuffers.data(), osN);
+
+        std::array<float, kMaxBands> bandPeak {};
+        float allPeak = 0.0f;
+        for (int b = 0; b < active; ++b)
+        {
+            juce::AudioBuffer<float> bandView (bandBuffers[(size_t) b].getArrayOfWritePointers(), channels, osN);
+            if (onBandSplit && (wantBandSplitMask & (1u << b))) onBandSplit (b, bandView, osN);
+            bands[(size_t) b].process (bandView, osN);
+
+            if (anySpace)
+            {
+                float bp = 0.0f;
+                for (int c = 0; c < channels; ++c)
+                    bp = juce::jmax (bp, peakOf (bandView.getReadPointer (c), osN));
+                bandPeak[(size_t) b] = bp;
+                allPeak = juce::jmax (allPeak, bp);
+            }
+        }
+
+        // Space (per-band reverb) + ducking, then sum (copy band 0 instead of clearing up first!).
+        for (int b = 0; b < active; ++b)
+        {
+            juce::AudioBuffer<float> bandView (bandBuffers[(size_t) b].getArrayOfWritePointers(), channels, osN);
+            if (anySpace && bands[(size_t) b].isSpaceActive())
+            {
+                const int src = bands[(size_t) b].getSettings().space.duckSource;
+                float duckLevel = bandPeak[(size_t) b];
+                if (src == 1) duckLevel = allPeak;
+                else if (src == 2) duckLevel = inputPeak;
+                else if (src >= 3) duckLevel = (src - 3) < active ? bandPeak[(size_t) (src - 3)] : 0.0f;
+                bands[(size_t) b].processSpace (bandView, osN, duckLevel);
+            }
+
+            if (b == 0)
+                for (int c = 0; c < channels; ++c)
+                    std::copy (bandView.getReadPointer (c), bandView.getReadPointer (c) + osN, up.getChannelPointer ((size_t) c));
+            else
+                for (int c = 0; c < channels; ++c)
+                {
+                    float* dst = up.getChannelPointer ((size_t) c);
+                    const float* s = bandView.getReadPointer (c);
+                    int i = 0;
+                    for (; i + 4 <= osN; i += 4) store4 (dst + i, load4 (dst + i) + load4 (s + i));
+                    for (; i < osN; ++i) dst[i] += s[i];
+                }
+        }
     }
 
     // Down-sample back into `buffer`
-    oversampler.processDown (block);
+    if (! bypassOs)
+        oversampler.processDown (block);
 
     // Global mix, output gain & pan
     const bool moves = mixSmoother.isSmoothing() || outGain.isSmoothing() || panL.isSmoothing() || panR.isSmoothing();
@@ -573,28 +781,77 @@ void Engine::process (juce::AudioBuffer<float>& buffer, int n) noexcept
         outGain.fillRamp (ramps.getWritePointer (1), n);
         panL.fillRamp (ramps.getWritePointer (2), n);
         panR.fillRamp (ramps.getWritePointer (3), n);
-    }
-    for (int c = 0; c < channels; ++c)
-    {
-        float* x = buffer.getWritePointer (c);
-        const float* d = dryBuffer.getReadPointer (c);
-        if (moves)
+        const float* m = ramps.getReadPointer (0);
+        const float* g = ramps.getReadPointer (1);
+        for (int c = 0; c < channels; ++c)
         {
-            const float* m = ramps.getReadPointer (0);
-            const float* g = ramps.getReadPointer (1);
+            float* x = buffer.getWritePointer (c);
+            const float* d = dryBuffer.getReadPointer (c);
             const float* p = ramps.getReadPointer (2 + c);
-            if (channels == 2) for (int i = 0; i < n; ++i) x[i] = (d[i] + m[i] * (x[i] - d[i])) * g[i] * p[i];
-            else               for (int i = 0; i < n; ++i) x[i] = (d[i] + m[i] * (x[i] - d[i])) * g[i];
+            int i = 0;
+            if (channels == 2)
+            {
+                for (; i + 4 <= n; i += 4)
+                {
+                    const Float4 dv = load4 (d + i);
+                    store4 (x + i, (dv + load4 (m + i) * (load4 (x + i) - dv)) * load4 (g + i) * load4 (p + i));
+                }
+                for (; i < n; ++i) x[i] = (d[i] + m[i] * (x[i] - d[i])) * g[i] * p[i];
+            }
+            else
+            {
+                for (; i + 4 <= n; i += 4)
+                {
+                    const Float4 dv = load4 (d + i);
+                    store4 (x + i, (dv + load4 (m + i) * (load4 (x + i) - dv)) * load4 (g + i));
+                }
+                for (; i < n; ++i) x[i] = (d[i] + m[i] * (x[i] - d[i])) * g[i];
+            }
         }
-        else
+    }
+    else
+    {
+        const float m = mixSmoother.getCurrent(), g = outGain.getCurrent();
+        for (int c = 0; c < channels; ++c)
         {
-            const float m = mixSmoother.getCurrent(), g = outGain.getCurrent();
+            float* x = buffer.getWritePointer (c);
             const float p = channels == 2 ? (c == 0 ? panL : panR).getCurrent() : 1.0f;
-            for (int i = 0; i < n; ++i) x[i] = (d[i] + m * (x[i] - d[i])) * g * p;
+            const float gp = g * p;
+            if (mixUnity)
+            {
+                if (! juce::exactlyEqual (gp, 1.0f))
+                {
+                    const Float4 vgp = four (gp);
+                    int i = 0;
+                    for (; i + 4 <= n; i += 4) store4 (x + i, load4 (x + i) * vgp);
+                    for (; i < n; ++i) x[i] *= gp;
+                }
+            }
+            else
+            {
+                const float* d = dryBuffer.getReadPointer (c);
+                const float gw = m * gp, gd = (1.0f - m) * gp;
+                const Float4 vgw = four (gw), vgd = four (gd);
+                int i = 0;
+                for (; i + 4 <= n; i += 4) store4 (x + i, vgd * load4 (d + i) + vgw * load4 (x + i));
+                for (; i < n; ++i) x[i] = gd * d[i] + gw * x[i];
+            }
         }
     }
 
-    st::dsp::isFiniteBuffer (buffer, n, true);
+    // Fast SIMD NaN/Inf check (only zeroes individual samples if sum is non-finite)
+    for (int c = 0; c < channels; ++c)
+    {
+        float* x = buffer.getWritePointer (c);
+        Float4 acc = four (0.0f);
+        int i = 0;
+        for (; i + 4 <= n; i += 4) acc += load4 (x + i);
+        float s = sum (acc);
+        for (; i < n; ++i) s += x[i];
+        if (! std::isfinite (s))
+            for (int k = 0; k < n; ++k)
+                if (! std::isfinite (x[k])) x[k] = 0.0f;
+    }
 }
 
 } // namespace stsat

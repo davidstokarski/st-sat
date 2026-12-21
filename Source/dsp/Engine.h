@@ -56,6 +56,7 @@ public:
     void process (juce::AudioBuffer<float>& band, int numSamples) noexcept;
     /** Adds this band's Space (reverb) to `band`, ducked by `duckSourcePeak` (linear peak of the chosen source this block). */
     void processSpace (juce::AudioBuffer<float>& band, int numSamples, float duckSourcePeak) noexcept;
+    bool isSpaceActive() const noexcept { return spaceRunning || settings.space.mix > 0.0005f; }
     const BandSettings& getSettings() const noexcept { return settings; }
 
     // UI feeds
@@ -68,7 +69,7 @@ public:
     const Saturator& getSaturator() const noexcept { return saturator; }
 
 private:
-    void applySettings() noexcept;
+    void applySettings (const BandSettings* prev) noexcept;
 
     BandSettings settings;
     bool settingsApplied = false;
@@ -78,7 +79,7 @@ private:
     Saturator saturator;
     std::array<st::dsp::Biquad, 4> toneEq;
     std::array<float, 4> toneApplied { 99.0f, 99.0f, 99.0f, 99.0f };
-    bool toneActive = false;
+    uint8_t toneMask = 0;
     void updateTone();
     st::dsp::Svf feedbackFilter;
     st::dsp::UpDownCompressor dynamics;
@@ -96,7 +97,8 @@ private:
     bool spaceRunning = false;
     std::array<float, 2> feedbackState {};
     ChannelMode lastChannelMode = ChannelMode::stereo;
-    float levelFollower = 0.0f, levelCoeff = 0.999f;
+    float levelFollower = 0.0f, levelCoeff = 0.999f, levelCoeffBlock = 0.9f;
+    int levelCoeffBlockN = 0;
 
     void processActiveChannels (juce::AudioBuffer<float>& band, int numSamples, int firstCh, int numActive) noexcept;
 };
@@ -140,9 +142,11 @@ public:
     BandProcessor& getBand (int i) noexcept { return bands[(size_t) i]; }
     const st::dsp::Crossover& getCrossover() const noexcept { return crossover; }
 
-    /** Optional hook: called per band with the band buffer at the base rate? No — oversampled rate,
+    /** Optional hook: called per band with the band buffer at the oversampled rate,
         after the crossover split and before band processing (used to feed envelope followers). */
     std::function<void (int band, const juce::AudioBuffer<float>&, int numSamples)> onBandSplit;
+    /** Bitmask of bands for which `onBandSplit` should be invoked (0 = none needed). */
+    uint32_t wantBandSplitMask = 0xffffffffu;
 
 private:
     GlobalSettings global;

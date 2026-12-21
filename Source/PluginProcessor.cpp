@@ -86,13 +86,14 @@ StSatProcessor::~StSatProcessor()
 void StSatProcessor::applyQualityChange()
 {
     const int q = juce::jlimit (0, 3, quality.getInt());
-    if (! prepared || q == engine.getQuality())
+    if (! prepared.load (std::memory_order_acquire) || q == engine.getQuality())
         return;
 
     // Re-preparing allocates, so never do it on the audio thread: pause processing (the wrapper
     // outputs silence for the few blocks this takes), rebuild, resume, then tell the host.
     suspendProcessing (true);
     engine.setQuality (q);
+    watcher.mark();
     suspendProcessing (false);
     setLatencySamples (engine.getLatencySamples());
 }
@@ -133,36 +134,45 @@ void StSatProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
         b.setSize (channels, kChunk, false, true, true);
     bandEnvCount.fill (0);
 
-    updateEngineSettings();
+    updateEngineSettings (true, true);
     engine.setQuality (quality.getInt());
     engine.reset();
-    prepared = true;
+    watcher.mark();
+    prepared.store (true, std::memory_order_release);
 
     setLatencySamples (engine.getLatencySamples());
     juce::ignoreUnused (samplesPerBlock);
 }
 
-void StSatProcessor::updateEngineSettings() noexcept
+void StSatProcessor::updateEngineSettings (bool modActive, bool tapping) noexcept
 {
+    auto readVal = [this, modActive] (const MRef& r) noexcept -> float
+    {
+        return modActive ? value (r) : r.get();
+    };
+
     Engine::GlobalSettings g;
     g.numBands = juce::jlimit (1, kMaxBands, numBands.getInt());
     g.slope = (st::dsp::Crossover::Slope) juce::jlimit (0, 2, slope.getInt());
     g.qualityIndex = juce::jlimit (0, 3, quality.getInt());
-    g.inputGainDb = value (inGain);
-    g.outputGainDb = value (outGain);
-    g.mix = value (mix) * 0.01f;
-    g.outputPan = value (outPan) * 0.01f;
+    g.inputGainDb = readVal (inGain);
+    g.outputGainDb = readVal (outGain);
+    g.mix = readVal (mix) * 0.01f;
+    g.outputPan = readVal (outPan) * 0.01f;
     for (int i = 0; i < kMaxCrossovers; ++i)
-        g.crossovers[(size_t) i] = value (crossovers[(size_t) i]);
+        g.crossovers[(size_t) i] = readVal (crossovers[(size_t) i]);
     engine.setGlobal (g);
 
     auto& tap = displayTaps;
     constexpr auto relaxed = std::memory_order_relaxed;
-    tap.numBands.store (g.numBands, relaxed);
-    tap.inGainDb.store (g.inputGainDb, relaxed);
-    tap.outGainDb.store (g.outputGainDb, relaxed);
-    tap.mix.store (g.mix, relaxed);
-    tap.outPan.store (g.outputPan, relaxed);
+    if (tapping)
+    {
+        tap.numBands.store (g.numBands, relaxed);
+        tap.inGainDb.store (g.inputGainDb, relaxed);
+        tap.outGainDb.store (g.outputGainDb, relaxed);
+        tap.mix.store (g.mix, relaxed);
+        tap.outPan.store (g.outputPan, relaxed);
+    }
 
     bool anySolo = false;
     for (int b = 0; b < g.numBands; ++b)
@@ -175,46 +185,49 @@ void StSatProcessor::updateEngineSettings() noexcept
         const auto& r = bandRefs[(size_t) b];
         BandSettings s;
         s.style = r.style.getInt();
-        s.driveDb = value (r.drive);
-        s.driveSpreadDb = value (r.driveSpread);
-        s.dynamics = value (r.dyn) * 0.01f;
-        s.upThresholdDb = value (r.upT);
-        s.upRatio = value (r.upR);
-        s.downThresholdDb = value (r.downT);
-        s.downRatio = value (r.downR);
-        s.attackMs = value (r.attack);
-        s.releaseMs = value (r.release);
+        s.driveDb = readVal (r.drive);
+        s.driveSpreadDb = readVal (r.driveSpread);
+        s.dynamics = readVal (r.dyn) * 0.01f;
+        s.upThresholdDb = readVal (r.upT);
+        s.upRatio = readVal (r.upR);
+        s.downThresholdDb = readVal (r.downT);
+        s.downRatio = readVal (r.downR);
+        s.attackMs = readVal (r.attack);
+        s.releaseMs = readVal (r.release);
         s.dynPosition = r.dynPos.getInt() == 0 ? DynamicsPosition::pre : DynamicsPosition::post;
-        s.toneDb = { value (r.toneLow), value (r.toneLmid), value (r.toneHmid), value (r.toneHigh) };
-        s.feedback = value (r.fb) * 0.01f;
-        s.feedbackHz = value (r.fbFreq);
-        s.mix = value (r.mix) * 0.01f;
-        s.levelDb = value (r.level);
-        s.pan = value (r.pan) * 0.01f;
+        s.toneDb = { readVal (r.toneLow), readVal (r.toneLmid), readVal (r.toneHmid), readVal (r.toneHigh) };
+        s.feedback = readVal (r.fb) * 0.01f;
+        s.feedbackHz = readVal (r.fbFreq);
+        s.mix = readVal (r.mix) * 0.01f;
+        s.levelDb = readVal (r.level);
+        s.pan = readVal (r.pan) * 0.01f;
         s.channels = (ChannelMode) juce::jlimit (0, 4, r.chan.getInt());
         s.bypass = r.bypass.getBool();
         s.audible = (r.mute.getBool() || (anySolo && ! r.solo.getBool())) ? 0.0f : 1.0f;
         s.autoGain = ag;
         s.space.type = r.spType.getInt();
-        s.space.mix = value (r.spMix) * 0.01f;
-        s.space.decaySeconds = value (r.spDecay);
-        s.space.size = value (r.spSize) * 0.01f;
-        s.space.predelayMs = value (r.spPre);
-        s.space.tone = value (r.spTone) * 0.01f;
-        s.space.width = value (r.spWidth) * 0.01f;
-        s.space.compression = value (r.spComp) * 0.01f;
-        s.space.duck = value (r.spDuck) * 0.01f;
+        s.space.mix = readVal (r.spMix) * 0.01f;
+        s.space.decaySeconds = readVal (r.spDecay);
+        s.space.size = readVal (r.spSize) * 0.01f;
+        s.space.predelayMs = readVal (r.spPre);
+        s.space.tone = readVal (r.spTone) * 0.01f;
+        s.space.width = readVal (r.spWidth) * 0.01f;
+        s.space.compression = readVal (r.spComp) * 0.01f;
+        s.space.duck = readVal (r.spDuck) * 0.01f;
         s.space.duckSource = r.spDuckSrc.getInt();
-        s.space.duckReleaseMs = value (r.spDuckRel);
+        s.space.duckReleaseMs = readVal (r.spDuckRel);
         engine.setBand (b, s);
 
-        auto& tb = tap.bands[(size_t) b];
-        tb.levelDb.store (s.levelDb, relaxed);
-        tb.pan.store (s.pan, relaxed);
-        tb.audible.store (s.audible, relaxed);
-        tb.mix.store (s.mix, relaxed);
-        for (size_t k = 0; k < 4; ++k) tb.toneDb[k].store (s.toneDb[k], relaxed);
-        tb.bypass.store (s.bypass, relaxed);
+        if (tapping)
+        {
+            auto& tb = tap.bands[(size_t) b];
+            tb.levelDb.store (s.levelDb, relaxed);
+            tb.pan.store (s.pan, relaxed);
+            tb.audible.store (s.audible, relaxed);
+            tb.mix.store (s.mix, relaxed);
+            for (size_t k = 0; k < 4; ++k) tb.toneDb[k].store (s.toneDb[k], relaxed);
+            tb.bypass.store (s.bypass, relaxed);
+        }
     }
 }
 
@@ -229,48 +242,94 @@ void StSatProcessor::pushTap (std::array<st::AnalyzerSource, 2>& tap, const juce
 
 void StSatProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
-    juce::ScopedNoDenormals noDenormals;
+    st::dsp::FastNoDenormals noDenormals;
+    if (! prepared.load (std::memory_order_acquire)) return;
 
     const int numIn = getTotalNumInputChannels();
     const int numOut = getTotalNumOutputChannels();
     const int total = buffer.getNumSamples();
+    if (total <= 0) return;
 
     for (int c = numIn; c < numOut; ++c)
         buffer.clear (c, 0, total);
 
-    const int channels = juce::jmin (2, numOut);
+    const int channels = juce::jmin (2, numOut, buffer.getNumChannels());
+    if (channels <= 0) return;
 
-    if (auto* ph = getPlayHead())
-        if (auto pos = ph->getPosition())
-            modMatrix.setTransport (*pos);
+    // Fast SIMD NaN/Inf sanitization once per block
+    for (int c = 0; c < channels; ++c)
+    {
+        float* p = buffer.getWritePointer (c);
+        st::dsp::Float4 acc = st::dsp::four (0.0f);
+        int i = 0;
+        for (; i + 4 <= total; i += 4) acc += st::dsp::load4 (p + i);
+        float s = st::dsp::sum (acc);
+        for (; i < total; ++i) s += p[i];
+        if (! std::isfinite (s))
+            for (int k = 0; k < total; ++k)
+                if (! std::isfinite (p[k])) p[k] = 0.0f;
+    }
+
+    const bool modActive = modMatrix.hasActiveRoutes();
+    if (modActive)
+        if (auto* ph = getPlayHead())
+            if (auto pos = ph->getPosition())
+                modMatrix.setTransport (*pos);
 
     inputMeter.push (buffer, total);
     preAnalyzer.push (buffer, total);
-    const bool tapping = displayTaps.active.load (std::memory_order_relaxed) && channels > 0;   // once: both taps get this block or neither
+    const bool tapping = displayTaps.active.load (std::memory_order_relaxed);   // once: both taps get this block or neither
     if (tapping) pushTap (displayTaps.in, buffer, channels, total);
 
-    for (int start = 0; start < total; start += kChunk)
+    uint32_t envBandMask = 0;
+    if (modActive)
     {
-        const int n = juce::jmin (kChunk, total - start);
-        float* ptrs[2] = { buffer.getWritePointer (0, start), channels > 1 ? buffer.getWritePointer (1, start) : nullptr };
-        juce::AudioBuffer<float> chunk (ptrs, channels, n);
-
-        // Envelope followers: input is fed for this chunk, bands from the previous chunk.
         for (int e = 0, num = modMatrix.getConfig().numEnvelopes; e < num; ++e)
         {
             const int src = modMatrix.getEnvelopeInputChoice (e);
-            if (src == 0)
-                modMatrix.feedEnvelopeInput (e, chunk.getArrayOfReadPointers(), channels, n);
-            else if (src - 1 < kMaxBands && bandEnvCount[(size_t) (src - 1)] > 0)
-            {
-                auto& bb = bandEnvBuffers[(size_t) (src - 1)];
-                modMatrix.feedEnvelopeInput (e, bb.getArrayOfReadPointers(), channels, bandEnvCount[(size_t) (src - 1)]);
-            }
+            if (src >= 1 && src - 1 < kMaxBands)
+                envBandMask |= (1u << (src - 1));
         }
-        modMatrix.advance (n);
+    }
+    engine.wantBandSplitMask = envBandMask;
 
-        updateEngineSettings();
-        engine.process (chunk, n);
+    if (! modActive)
+    {
+        if (watcher.take() || tapping)
+            updateEngineSettings (false, tapping);
+        for (int start = 0; start < total; start += kChunk)
+        {
+            const int n = juce::jmin (kChunk, total - start);
+            float* ptrs[2] = { buffer.getWritePointer (0, start), channels > 1 ? buffer.getWritePointer (1, start) : nullptr };
+            juce::AudioBuffer<float> chunk (ptrs, channels, n);
+            engine.process (chunk, n);
+        }
+    }
+    else
+    {
+        for (int start = 0; start < total; start += kChunk)
+        {
+            const int n = juce::jmin (kChunk, total - start);
+            float* ptrs[2] = { buffer.getWritePointer (0, start), channels > 1 ? buffer.getWritePointer (1, start) : nullptr };
+            juce::AudioBuffer<float> chunk (ptrs, channels, n);
+
+            // Envelope followers: input is fed for this chunk, bands from the previous chunk.
+            for (int e = 0, num = modMatrix.getConfig().numEnvelopes; e < num; ++e)
+            {
+                const int src = modMatrix.getEnvelopeInputChoice (e);
+                if (src == 0)
+                    modMatrix.feedEnvelopeInput (e, chunk.getArrayOfReadPointers(), channels, n);
+                else if (src - 1 < kMaxBands && bandEnvCount[(size_t) (src - 1)] > 0)
+                {
+                    auto& bb = bandEnvBuffers[(size_t) (src - 1)];
+                    modMatrix.feedEnvelopeInput (e, bb.getArrayOfReadPointers(), channels, bandEnvCount[(size_t) (src - 1)]);
+                }
+            }
+            modMatrix.advance (n);
+
+            updateEngineSettings (true, tapping);
+            engine.process (chunk, n);
+        }
     }
 
     outputMeter.push (buffer, total);

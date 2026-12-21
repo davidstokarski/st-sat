@@ -97,6 +97,21 @@ struct Saturator::Impl
     int numChannels = 0;
     std::vector<detail::StyleBank> banks;   // one bank of all styles per channel
     std::vector<detail::OnePole> dcBlock;   // final DC removal per channel
+    st::dsp::BlockPolePlan dcPlan;
+    st::dsp::BlockSectionPlan fbPlan;
+    double fbA1 = -1.0e9, fbA2 = -1.0e9, fbA3 = -1.0e9, fbM0 = -1.0e9, fbM1 = -1.0e9, fbM2 = -1.0e9;
+
+    const st::dsp::BlockSectionPlan& getFbPlan (const st::dsp::Svf& f) noexcept
+    {
+        const auto& c = f.getCoefficients();
+        if (! juce::exactlyEqual (c.a1, fbA1) || ! juce::exactlyEqual (c.a2, fbA2) || ! juce::exactlyEqual (c.a3, fbA3)
+            || ! juce::exactlyEqual (c.m0, fbM0) || ! juce::exactlyEqual (c.m1, fbM1) || ! juce::exactlyEqual (c.m2, fbM2))
+        {
+            fbA1 = c.a1; fbA2 = c.a2; fbA3 = c.a3; fbM0 = c.m0; fbM1 = c.m1; fbM2 = c.m2;
+            fbPlan = st::dsp::BlockSectionPlan::fromSvf (c.a1, c.a2, c.a3, c.m0, c.m1, c.m2);
+        }
+        return fbPlan;
+    }
 
     int current = 0, previous = 0;
     bool fading = false;
@@ -170,6 +185,10 @@ void Saturator::prepare (double sampleRate, int, int numChannels)
         b.prepare (d.setup);
     for (auto& f : d.dcBlock)
         f.setCutoff (5.0, sampleRate);
+    {
+        const double g = d.dcBlock[0].G;
+        d.dcPlan.set (1.0 - 2.0 * g, 2.0 * g, g - 1.0, 1.0 - g);
+    }
 
     d.fadeInc = (float) (1.0 / (crossfadeSeconds * sampleRate));
     d.driveCoef = 1.0 - std::exp (-1.0 / (0.25 * driveSmoothingSeconds * sampleRate));   // ~98% settled in 20 ms
@@ -337,6 +356,8 @@ namespace
     {
         st::dsp::Double2 dcG, dcS;      // final DC removal
         st::dsp::SvfPair filter;
+        const st::dsp::BlockPolePlan* dcPlan = nullptr;
+        const st::dsp::BlockSectionPlan* fbPlan = nullptr;
         float fed[2];
     };
 
@@ -344,6 +365,166 @@ namespace
     bool runPiece (Style& left, Style& right, const PieceInput& p, PieceState& state, float* const* out) noexcept
     {
         using namespace st::dsp;
+
+        // Open-loop steady fast path (95%+ of all bands!): run style block-wise (4-sample BlockFilter + Float4 SIMD),
+        // then 4-sample BlockPolePlan DC blocker, then 4-sample state-only advanceDouble2 for the idle feedback SVF!
+        if constexpr (! closed)
+        {
+            if (p.step == 0)
+            {
+                const int n = p.n;
+                alignas (16) const float adArr[4] = { p.antiDenormal, -p.antiDenormal, p.antiDenormal, -p.antiDenormal };
+                const Float4 vAd = load4 (adArr);
+
+                // 1. Pre-gain + anti-denormal into out[]
+                if constexpr (preGain)
+                {
+                    int i = 0;
+                    for (; i + 4 <= n; i += 4)
+                    {
+                        store4 (out[0] + i, load4 (p.in[0] + i) * load4 (p.pre[0] + i) + vAd);
+                        store4 (out[1] + i, load4 (p.in[1] + i) * load4 (p.pre[1] + i) + vAd);
+                    }
+                    float ad = (i & 1) ? -p.antiDenormal : p.antiDenormal;
+                    for (; i < n; ++i, ad = -ad)
+                    {
+                        out[0][i] = p.in[0][i] * p.pre[0][i] + ad;
+                        out[1][i] = p.in[1][i] * p.pre[1][i] + ad;
+                    }
+                }
+                else if constexpr (chans > 1)
+                {
+                    int i = 0;
+                    for (; i + 4 <= n; i += 4)
+                    {
+                        store4 (out[0] + i, load4 (p.in[0] + i) + vAd);
+                        store4 (out[1] + i, load4 (p.in[1] + i) + vAd);
+                    }
+                    float ad = (i & 1) ? -p.antiDenormal : p.antiDenormal;
+                    for (; i < n; ++i, ad = -ad) { out[0][i] = p.in[0][i] + ad; out[1][i] = p.in[1][i] + ad; }
+                }
+                else
+                {
+                    int i = 0;
+                    for (; i + 4 <= n; i += 4) store4 (out[0] + i, load4 (p.in[0] + i) + vAd);
+                    float ad = (i & 1) ? -p.antiDenormal : p.antiDenormal;
+                    for (; i < n; ++i, ad = -ad) out[0][i] = p.in[0][i] + ad;
+                }
+
+                // 2. Style block processing (in place on out[], working on copies so blowup leaves state untouched)
+                Style a = left, b = right;
+                if constexpr (chans > 1) a.processBlockStereo (b, out[0], out[1], n, p.ctx[0]);
+                else                     a.processBlockMono (out[0], n, p.ctx[0]);
+
+                // 3. Post-style gain + widen -> 4-sample DC blocker -> narrow & finite/ceiling check + undoPre
+                const float g = p.gain[0];
+                const Float4 vg = four (g);
+                alignas (16) Double2 buf[64];
+                if constexpr (chans > 1)
+                {
+                    int i = 0;
+                    for (; i + 4 <= n; i += 4)
+                    {
+                        Double2 l01, l23, r01, r23;
+                        widen (load4 (out[0] + i) * vg, l01, l23);
+                        widen (load4 (out[1] + i) * vg, r01, r23);
+                        buf[i]     = zipLow  (l01, r01);
+                        buf[i + 1] = zipHigh (l01, r01);
+                        buf[i + 2] = zipLow  (l23, r23);
+                        buf[i + 3] = zipHigh (l23, r23);
+                    }
+                    for (; i < n; ++i) buf[i] = pair ((double) (out[0][i] * g), (double) (out[1][i] * g));
+                }
+                else
+                {
+                    const Double2 z = pair (0.0);
+                    int i = 0;
+                    for (; i + 4 <= n; i += 4)
+                    {
+                        Double2 l01, l23;
+                        widen (load4 (out[0] + i) * vg, l01, l23);
+                        buf[i]     = zipLow  (l01, z);
+                        buf[i + 1] = zipHigh (l01, z);
+                        buf[i + 2] = zipLow  (l23, z);
+                        buf[i + 3] = zipHigh (l23, z);
+                    }
+                    for (; i < n; ++i) buf[i] = pair ((double) (out[0][i] * g), 0.0);
+                }
+
+                Double2 dcS = state.dcS;
+                state.dcPlan->processDouble2 (dcS, buf, n);
+
+                Float4 maxAbs = four (0.0f), sumChk = four (0.0f);
+                if constexpr (chans > 1)
+                {
+                    int i = 0;
+                    for (; i + 4 <= n; i += 4)
+                    {
+                        Float4 w0 = narrow (zipLow  (buf[i], buf[i + 1]), zipLow  (buf[i + 2], buf[i + 3]));
+                        Float4 w1 = narrow (zipHigh (buf[i], buf[i + 1]), zipHigh (buf[i + 2], buf[i + 3]));
+                        maxAbs = larger (maxAbs, larger (magnitude (w0), magnitude (w1)));
+                        sumChk += w0 + w1;
+                        if constexpr (preGain)
+                            if (p.undoPre) { w0 = w0 / load4 (p.pre[0] + i); w1 = w1 / load4 (p.pre[1] + i); }
+                        store4 (out[0] + i, w0);
+                        store4 (out[1] + i, w1);
+                        Double2 l01, l23, r01, r23;
+                        widen (w0, l01, l23); widen (w1, r01, r23);
+                        buf[i]     = zipLow  (l01, r01);
+                        buf[i + 1] = zipHigh (l01, r01);
+                        buf[i + 2] = zipLow  (l23, r23);
+                        buf[i + 3] = zipHigh (l23, r23);
+                    }
+                    for (; i < n; ++i)
+                    {
+                        float c0 = (float) first (buf[i]), c1 = (float) second (buf[i]);
+                        if (! (std::abs (c0) < 1.0e3f) || ! (std::abs (c1) < 1.0e3f))
+                            return false;
+                        if constexpr (preGain) if (p.undoPre) { c0 /= p.pre[0][i]; c1 /= p.pre[1][i]; }
+                        out[0][i] = c0; out[1][i] = c1;
+                        buf[i] = pair ((double) c0, (double) c1);
+                    }
+                }
+                else
+                {
+                    const Double2 z = pair (0.0);
+                    int i = 0;
+                    for (; i + 4 <= n; i += 4)
+                    {
+                        const Float4 w0 = narrow (zipLow (buf[i], buf[i + 1]), zipLow (buf[i + 2], buf[i + 3]));
+                        maxAbs = larger (maxAbs, magnitude (w0));
+                        sumChk += w0;
+                        store4 (out[0] + i, w0);
+                        Double2 l01, l23;
+                        widen (w0, l01, l23);
+                        buf[i]     = zipLow  (l01, z);
+                        buf[i + 1] = zipHigh (l01, z);
+                        buf[i + 2] = zipLow  (l23, z);
+                        buf[i + 3] = zipHigh (l23, z);
+                    }
+                    for (; i < n; ++i)
+                    {
+                        const float c0 = (float) first (buf[i]);
+                        if (! (std::abs (c0) < 1.0e3f))
+                            return false;
+                        out[0][i] = c0;
+                        buf[i] = pair ((double) c0, 0.0);
+                    }
+                }
+                if (! (largest (maxAbs) < 1.0e3f) || ! std::isfinite (sum (sumChk)))
+                    return false;
+
+                // 4. Keep idle feedback filter warm via 4-sample state-only advanceDouble2!
+                const Double2 last = state.fbPlan->advanceDouble2 (state.filter.s1, state.filter.s2, buf, n);
+                state.dcS = dcS;
+                state.fed[0] = flushDenormal ((float) first (last));
+                state.fed[1] = flushDenormal ((float) second (last));
+                left = a;
+                if constexpr (chans > 1) right = b;
+                return true;
+            }
+        }
+
         Style a = left, b = right;
         auto s = state;
         float ad = p.antiDenormal, fed0 = s.fed[0], fed1 = s.fed[1];
@@ -446,7 +627,9 @@ bool Saturator::processPiece (float* const* ch, int numActive, int start, int n,
 
     auto& f0 = d.dcBlock[0];
     auto& f1 = d.dcBlock[numActive > 1 ? 1 : 0];
-    PieceState state { st::dsp::pair (f0.G), st::dsp::pair (f0.s, numActive > 1 ? f1.s : 0.0), st::dsp::SvfPair (*loop.filter), { loop.state[0], numActive > 1 ? loop.state[1] : 0.0f } };
+    PieceState state { st::dsp::pair (f0.G), st::dsp::pair (f0.s, numActive > 1 ? f1.s : 0.0), st::dsp::SvfPair (*loop.filter),
+                       &d.dcPlan, &d.getFbPlan (*loop.filter),
+                       { loop.state[0], numActive > 1 ? loop.state[1] : 0.0f } };
     const bool pre = numActive > 1 && loop.preGain[0] != nullptr;
     PieceInput in { { ch[0] + start, numActive > 1 ? ch[1] + start : nullptr },
                     loop.gain != nullptr ? loop.gain + start : nullptr,
@@ -503,7 +686,7 @@ void Saturator::process (float* const* channels, int numChannels, int numSamples
 
 void Saturator::processBlock (float* const* channels, int numChannels, int numSamples) noexcept
 {
-    juce::ScopedNoDenormals noDenormals;
+    st::dsp::FastNoDenormals noDenormals;
     constexpr int maxCh = 16;
     float frame[maxCh];
     const int n = juce::jmin (numChannels, maxCh);

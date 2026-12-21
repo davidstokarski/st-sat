@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <st_shell/st_shell.h>
 
 namespace stsat::detail
 {
@@ -18,9 +19,19 @@ constexpr double kPi = 3.14159265358979323846;
 
 /** Smooth max(z, 0) with knee width k (hyperbolic). */
 inline float smax (float z, float k) noexcept { return 0.5f * (z + std::sqrt (z * z + k * k)); }
+inline st::dsp::Float4 smax4 (st::dsp::Float4 z, st::dsp::Float4 k2) noexcept
+{
+    using namespace st::dsp;
+    return four (0.5f) * (z + squareRoot (z * z + k2));
+}
 
 /** Algebraic soft saturator, slope 1 at 0, ceiling +-1. Gentler knee than tanh. */
 inline float algSat (float x) noexcept { return x / std::sqrt (1.0f + x * x); }
+inline st::dsp::Float4 algSat4 (st::dsp::Float4 x) noexcept
+{
+    using namespace st::dsp;
+    return x / squareRoot (four (1.0f) + x * x);
+}
 
 /** Rational tanh approximation (exact +-1 and zero slope at |x| = 3). */
 inline float fastTanh (float x) noexcept
@@ -29,6 +40,13 @@ inline float fastTanh (float x) noexcept
     const float x2 = x * x;
     return x * (27.0f + x2) / (27.0f + 9.0f * x2);
 }
+inline st::dsp::Float4 fastTanh4 (st::dsp::Float4 x) noexcept
+{
+    using namespace st::dsp;
+    x = larger (smaller (x, four (3.0f)), four (-3.0f));
+    const Float4 x2 = x * x;
+    return x * (four (27.0f) + x2) / (four (27.0f) + four (9.0f) * x2);
+}
 
 /** Asymmetric algebraic saturator: slope 1 at 0, ceilings +1/kp and -1/kn (C2 at 0). */
 inline float asymAlg (float x, float kp, float kn) noexcept
@@ -36,9 +54,20 @@ inline float asymAlg (float x, float kp, float kn) noexcept
     const float kx = (x >= 0.0f ? kp : kn) * x;
     return x / std::sqrt (1.0f + kx * kx);
 }
+inline st::dsp::Float4 asymAlg4 (st::dsp::Float4 x, st::dsp::Float4 kp, st::dsp::Float4 kn) noexcept
+{
+    using namespace st::dsp;
+    const Float4 kx = ifLarger (x, four (0.0f), kp, kn) * x;
+    return x / squareRoot (four (1.0f) + kx * kx);
+}
 
 /** "Root" saturator: slope 1 at 0, grows like sqrt|x| -> never flattens, very gentle. */
 inline float rootSat (float x) noexcept { return x / std::sqrt (std::sqrt (1.0f + x * x)); }
+inline st::dsp::Float4 rootSat4 (st::dsp::Float4 x) noexcept
+{
+    using namespace st::dsp;
+    return x / squareRoot (squareRoot (four (1.0f) + x * x));
+}
 inline float rootSatSlope (float x) noexcept
 {
     const float a = 1.0f + x * x;
@@ -46,10 +75,47 @@ inline float rootSatSlope (float x) noexcept
 }
 
 /** Smooth-knee clipper: linear around 0, approaches +tPos / -tNeg with knee width k. f(0) = 0. */
+inline float kneeClipOff (float tPos, float tNeg, float k) noexcept { return smax (-tPos, k) - smax (-tNeg, k); }
+inline float kneeClip (float x, float tPos, float tNeg, float k, float off) noexcept
+{
+    return x - smax (x - tPos, k) + smax (-x - tNeg, k) + off;
+}
 inline float kneeClip (float x, float tPos, float tNeg, float k) noexcept
 {
-    const float off = smax (-tPos, k) - smax (-tNeg, k);
-    return x - smax (x - tPos, k) + smax (-x - tNeg, k) + off;
+    return kneeClip (x, tPos, tNeg, k, kneeClipOff (tPos, tNeg, k));
+}
+inline float kneeClipSym (float x, float t, float k) noexcept
+{
+    return x - smax (x - t, k) + smax (-x - t, k);
+}
+inline st::dsp::Float4 kneeClip4 (st::dsp::Float4 x, st::dsp::Float4 tPos, st::dsp::Float4 tNeg, st::dsp::Float4 k2, st::dsp::Float4 off) noexcept
+{
+    return x - smax4 (x - tPos, k2) + smax4 (-x - tNeg, k2) + off;
+}
+
+/** Fast asinh(x), accurate to < 2.5e-7 (-132 dB) across all x (exact Taylor near 0, quickLog elsewhere). */
+inline float fastAsinh (float x) noexcept
+{
+    const float a = std::abs (x);
+    float r;
+    if (a < 0.25f)
+    {
+        const float a2 = a * a;
+        r = a * (1.0f + a2 * (-0.16666667f + a2 * (0.075f + a2 * (-0.044642857f + a2 * 0.030381944f))));
+    }
+    else
+        r = st::dsp::quickLog (a + std::sqrt (a * a + 1.0f));
+    return x < 0.0f ? -r : r;
+}
+inline st::dsp::Float4 fastAsinh4 (st::dsp::Float4 x) noexcept
+{
+    using namespace st::dsp;
+    const Float4 a = magnitude (x);
+    const Float4 a2 = a * a;
+    const Float4 small = a * (four (1.0f) + a2 * (four (-0.16666667f) + a2 * (four (0.075f) + a2 * (four (-0.044642857f) + a2 * four (0.030381944f)))));
+    const Float4 big = quickLog (a + squareRoot (a2 + four (1.0f)));
+    const Float4 r = ifLarger (four (0.25f), a, small, big);
+    return ifLarger (four (0.0f), x, -r, r);
 }
 
 /** sin() approximation, accurate to ~2e-4 for any argument (range reduced). */
@@ -61,6 +127,21 @@ inline float fastSin (float x) noexcept
     else if (x < -halfPi) x = -pi - x;
     const float x2 = x * x;
     return x * (1.0f + x2 * (-0.166666667f + x2 * (0.00833333310f + x2 * -0.000198408740f)));
+}
+inline st::dsp::Float4 fastSin4 (st::dsp::Float4 x) noexcept
+{
+    using namespace st::dsp;
+    const Float4 twoPi = four (6.28318530718f), invTwoPi = four (0.159154943092f);
+    const Float4 halfPi = four (1.57079632679f), pi = four (3.14159265359f);
+    const Float4 scaled = x * invTwoPi + four (0.5f);
+    alignas (16) float sArr[4];
+    store4 (sArr, scaled);
+    alignas (16) float fArr[4] = { std::floor (sArr[0]), std::floor (sArr[1]), std::floor (sArr[2]), std::floor (sArr[3]) };
+    x -= twoPi * load4 (fArr);
+    x = ifLarger (x, halfPi, pi - x, x);
+    x = ifLarger (-halfPi, x, -pi - x, x);
+    const Float4 x2 = x * x;
+    return x * (four (1.0f) + x2 * (four (-0.166666667f) + x2 * (four (0.00833333310f) + x2 * four (-0.000198408740f))));
 }
 
 /** tan() approximation for 0 <= x <= ~1.4 (Pade 3/2), used for per-sample cutoff modulation. */
@@ -118,7 +199,9 @@ struct TriodeTable
 
     float operator() (float x) const noexcept
     {
-        const float pos = std::clamp ((x - lo) * invStep, 0.0f, (float) size - 1.0e-3f);
+        // limited so that not a number lands on 0 too (std::clamp would pass it on, and (int) of it is undefined)
+        const float raw = (x - lo) * invStep, top = (float) size - 1.0e-3f;
+        const float pos = raw > 0.0f ? (raw < top ? raw : top) : 0.0f;
         const int i = (int) pos;
         const float t = pos - (float) i;
         const float* p = v + i;   // p[0..3] = points i-1 .. i+2
@@ -130,12 +213,43 @@ struct TriodeTable
 inline const TriodeTable kTriodeTable;
 
 inline float triode (float v) noexcept { return kTriodeTable (v); }
+inline st::dsp::Float4 triode4 (st::dsp::Float4 x) noexcept
+{
+    using namespace st::dsp;
+    const Float4 pos = smaller (larger ((x - four (TriodeTable::lo)) * four (TriodeTable::invStep), four (0.0f)),
+                                four ((float) TriodeTable::size - 1.0e-3f));
+    alignas (16) float pArr[4];
+    store4 (pArr, pos);
+    const int i0 = (int) pArr[0], i1 = (int) pArr[1], i2 = (int) pArr[2], i3 = (int) pArr[3];
+    alignas (16) const float iArr[4] = { (float) i0, (float) i1, (float) i2, (float) i3 };
+    const Float4 t = pos - load4 (iArr);
+    Float4 a = load4 (kTriodeTable.v + i0), b = load4 (kTriodeTable.v + i1),
+           c = load4 (kTriodeTable.v + i2), d = load4 (kTriodeTable.v + i3);
+    transpose (a, b, c, d);
+    return b + four (0.5f) * t * (c - a + t * (four (2.0f) * a - four (5.0f) * b + four (4.0f) * c - d
+                                               + t * (four (3.0f) * (b - c) + d - a)));
+}
 
 /** Push-pull pair of triodes: even orders cancel, symmetric ceiling ~1.3. */
 inline float pushPull (float v) noexcept { return 0.5f * (triode (v) - triode (-v)); }
+inline st::dsp::Float4 pushPull4 (st::dsp::Float4 v) noexcept { return st::dsp::four (0.5f) * (triode4 (v) - triode4 (-v)); }
 
 /** Bipolar transistor (common emitter, normalised): exponential expansion upwards, soft cutoff to -1. */
-inline float bjt (float v) noexcept { return std::exp (std::clamp (v, -14.0f, 3.0f)) - 1.0f; }
+inline float bjt (float v) noexcept
+{
+    v = std::clamp (v, -14.0f, 3.0f);
+    if (std::abs (v) < 0.25f)
+        return v * (1.0f + v * (0.5f + v * (0.16666667f + v * (0.041666668f + v * (0.0083333338f + v * 0.0013888889f)))));
+    return st::dsp::quickExp (v) - 1.0f;
+}
+inline st::dsp::Float4 bjt4 (st::dsp::Float4 v) noexcept
+{
+    using namespace st::dsp;
+    v = larger (smaller (v, four (3.0f)), four (-14.0f));
+    const Float4 small = v * (four (1.0f) + v * (four (0.5f) + v * (four (0.16666667f) + v * (four (0.041666668f) + v * (four (0.0083333338f) + v * four (0.0013888889f))))));
+    const Float4 big = quickExp (v) - four (1.0f);
+    return ifLarger (four (0.25f), magnitude (v), small, big);
+}
 
 /** Biased algebraic stage with static offset removed and unity slope: even + odd harmonics. */
 struct BiasedAlg
@@ -150,25 +264,42 @@ struct BiasedAlg
     }
 
     float operator() (float x) const noexcept { return (algSat (x + bias) - offset) * norm; }
+    st::dsp::Float4 apply4 (st::dsp::Float4 x) const noexcept
+    {
+        using namespace st::dsp;
+        return (algSat4 (x + four (bias)) - four (offset)) * four (norm);
+    }
 };
 
 //==============================================================================
 // Linear building blocks (double state: robust at 768 kHz with very low cutoffs)
 
-/** Topology-preserving one-pole (LP; HP = x - LP). */
+/** Topology-preserving one-pole (LP; HP = x - LP), with lazy 4-sample BlockPolePlan cache. */
 struct OnePole
 {
     double G = 0.0, s = 0.0;
+    st::dsp::BlockPolePlan lpPlan, hpPlan;
+    bool planDirty = true;
 
     void setCutoff (double fc, double fs) noexcept
     {
         const double g = std::tan (kPi * std::clamp (fc, 1.0e-3, 0.49 * fs) / fs);
         G = g / (1.0 + g);
+        planDirty = true;
     }
 
-    void setG (double g) noexcept { G = g / (1.0 + g); }
+    void setG (double g) noexcept { G = g / (1.0 + g); planDirty = true; }
 
     void reset() noexcept { s = 0.0; }
+
+    void ensurePlans() noexcept
+    {
+        if (! planDirty) return;
+        const double a = 1.0 - 2.0 * G, b = 2.0 * G;
+        lpPlan.set (a, b, 1.0 - G, G);
+        hpPlan.set (a, b, G - 1.0, 1.0 - G);
+        planDirty = false;
+    }
 
     double lp (double x) noexcept
     {
@@ -179,15 +310,55 @@ struct OnePole
     }
 
     double hp (double x) noexcept { return x - lp (x); }
+
+    void processLpMono (float* x, int n) noexcept { ensurePlans(); lpPlan.processMono (s, x, n); }
+    void processHpMono (float* x, int n) noexcept { ensurePlans(); hpPlan.processMono (s, x, n); }
+
+    static void processLpStereo (OnePole& a, OnePole& b, float* ch0, float* ch1, int n) noexcept
+    {
+        a.ensurePlans();
+        a.lpPlan.processStereo (a.s, b.s, ch0, ch1, n);
+    }
+    static void processHpStereo (OnePole& a, OnePole& b, float* ch0, float* ch1, int n) noexcept
+    {
+        a.ensurePlans();
+        a.hpPlan.processStereo (a.s, b.s, ch0, ch1, n);
+    }
+    /** Writes lo = LP(in) and hi = in - lo (exact TPT split). */
+    static void processSplitMono (OnePole& a, const float* in, float* lo, float* hi, int n) noexcept
+    {
+        using namespace st::dsp;
+        std::copy (in, in + n, lo);
+        a.processLpMono (lo, n);
+        int i = 0;
+        for (; i + 4 <= n; i += 4) store4 (hi + i, load4 (in + i) - load4 (lo + i));
+        for (; i < n; ++i) hi[i] = in[i] - lo[i];
+    }
+    static void processSplitStereo (OnePole& a, OnePole& b, const float* in0, const float* in1,
+                                    float* lo0, float* lo1, float* hi0, float* hi1, int n) noexcept
+    {
+        using namespace st::dsp;
+        std::copy (in0, in0 + n, lo0);
+        std::copy (in1, in1 + n, lo1);
+        processLpStereo (a, b, lo0, lo1, n);
+        int i = 0;
+        for (; i + 4 <= n; i += 4)
+        {
+            store4 (hi0 + i, load4 (in0 + i) - load4 (lo0 + i));
+            store4 (hi1 + i, load4 (in1 + i) - load4 (lo1 + i));
+        }
+        for (; i < n; ++i) { hi0[i] = in0[i] - lo0[i]; hi1[i] = in1[i] - lo1[i]; }
+    }
 };
 
-/** Andrew Simper's linear trapezoidal state-variable filter (stable under any setting). */
+/** Andrew Simper's linear trapezoidal state-variable filter (stable under any setting), with precomputed BlockSectionPlan. */
 struct Svf
 {
     enum class Type { lowpass, highpass, bandpass, bell, lowShelf, highShelf };
 
     double a1 = 0.0, a2 = 0.0, a3 = 0.0, m0 = 1.0, m1 = 0.0, m2 = 0.0;
     double ic1 = 0.0, ic2 = 0.0;
+    st::dsp::BlockSectionPlan plan;
 
     void set (Type type, double fc, double q, double gainDb, double fs) noexcept
     {
@@ -209,6 +380,7 @@ struct Svf
         a1 = 1.0 / (1.0 + g * (g + k));
         a2 = g * a1;
         a3 = g * a2;
+        plan = st::dsp::BlockSectionPlan::fromSvf (a1, a2, a3, m0, m1, m2);
     }
 
     void reset() noexcept { ic1 = ic2 = 0.0; }
@@ -224,6 +396,12 @@ struct Svf
     }
 
     float operator() (float x) noexcept { return (float) tick ((double) x); }
+
+    void processMono (float* x, int n) noexcept { plan.processMono (ic1, ic2, x, n); }
+    static void processStereo (Svf& a, Svf& b, float* ch0, float* ch1, int n) noexcept
+    {
+        a.plan.processStereo (a.ic1, a.ic2, b.ic1, b.ic2, ch0, ch1, n);
+    }
 };
 
 /** Attack/release envelope follower (one-pole, sample-rate aware, denormal-safe). */
