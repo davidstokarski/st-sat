@@ -264,9 +264,12 @@ void BandProcessor::process (juce::AudioBuffer<float>& band, int n) noexcept
     const bool bpMoves = bypassMix.isSmoothing();
     const float bpNow = bypassMix.getCurrent();
     const bool bpUnity = ! bpMoves && juce::exactlyEqual (bpNow, 1.0f);
-    const bool needDry = ! wetUnity || ! bpUnity;
+    const bool gainsMove = audibleGain.isSmoothing() || gainL.isSmoothing() || gainR.isSmoothing();
+    // The crossfade at the end reads the dry band while level, pan or mute move, even with mix and bypass at rest.
+    const bool dryReadAfter = ! bpUnity || gainsMove;
+    const bool needDry = ! wetUnity || dryReadAfter;
 
-    // Keep the unprocessed band ONLY when band-mix or bypass crossfade actually reads it.
+    // Keep the unprocessed band only when the band mix or the crossfade at the end reads it.
     if (needDry)
         for (int c = 0; c < channels; ++c)
             dry.copyFrom (c, 0, band, c, 0, n);
@@ -280,7 +283,7 @@ void BandProcessor::process (juce::AudioBuffer<float>& band, int n) noexcept
         if (isMS)
         {
             encodeMidSide (band.getWritePointer (0), band.getWritePointer (1), n);
-            if (! wetUnity) encodeMidSide (dry.getWritePointer (0), dry.getWritePointer (1), n);
+            if (needDry) encodeMidSide (dry.getWritePointer (0), dry.getWritePointer (1), n);
         }
 
         switch (mode)
@@ -328,7 +331,7 @@ void BandProcessor::process (juce::AudioBuffer<float>& band, int n) noexcept
         if (isMS)
         {
             decodeMidSide (band.getWritePointer (0), band.getWritePointer (1), n);
-            if (! wetUnity && ! bpUnity) decodeMidSide (dry.getWritePointer (0), dry.getWritePointer (1), n);
+            if (needDry && dryReadAfter) decodeMidSide (dry.getWritePointer (0), dry.getWritePointer (1), n);
         }
     }
     else
@@ -631,7 +634,9 @@ void Engine::process (juce::AudioBuffer<float>& buffer, int n) noexcept
 
     const bool mixUnity = ! mixSmoother.isSmoothing() && juce::exactlyEqual (mixSmoother.getCurrent(), 1.0f);
     const bool bypassOs = currentFactor == 0;
-    const bool needDry = ! bypassOs || ! mixUnity;
+    // The mix at the end reads the dry signal whenever anything there moves (output gain and pan too).
+    const bool outMoves = outGain.isSmoothing() || panL.isSmoothing() || panR.isSmoothing();
+    const bool needDry = ! bypassOs || ! mixUnity || outMoves;
 
     // Dry path (latency compensated) for the global mix; at 1x with mix=100% there is no latency state to keep warm.
     if (needDry)
