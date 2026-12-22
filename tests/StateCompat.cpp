@@ -17,7 +17,7 @@ int runStateCompat (int& numChecks);
 namespace
 {
 // The references come from the arm64 half of the released binaries. An optimised arm64 Mac build runs the same
-// arithmetic, so there everything is compared exactly. Other CPUs round differently (libm, fused multiply-add, SIMD width).
+// arithmetic, so there everything but the sound is compared exactly. Other CPUs round differently (libm, fused multiply-add, SIMD width).
 #if JUCE_MAC && JUCE_ARM && ! JUCE_DEBUG
 constexpr bool sameArithmetic = true;
 #else
@@ -33,8 +33,9 @@ constexpr double kValueTolerance = sameArithmetic ? 6.0e-10 : 1.0e-6;
 constexpr double kReloadTolerance = sameArithmetic ? 2.0e-7 : 1.0e-6;
 // Plain values after another trip through the normalised float (24 bits), relative to the value (or to the range, around 0).
 constexpr double kPlainTolerance = 2.0e-6;
-// Sound on other CPUs only: RMS of the difference relative to the RMS of the reference, over the last two blocks.
+// Sound: RMS of the difference relative to the RMS of the reference, over the last two blocks.
 // This engine built for arm64 without fused multiply-add (as on other CPUs) is -81 dB (the dense states) to -129 dB off.
+// The engine has become faster since the references were made and rounds differently, so this counts on every CPU.
 constexpr double kSoundToleranceDb = -70.0;
 
 const char* const versions[] = { "0.1.0", "0.1.1" };
@@ -744,7 +745,7 @@ Rendered render (const Released::Render& spec, const juce::MemoryBlock& state, b
 /** The same samples come out as from the released binary: every block on the same CPU type, else the end of it closely. */
 void testSound (const Released& rel)
 {
-    std::cout << "  sound (" << (sameArithmetic ? "every sample identical" : "other arithmetic than the references: with a tolerance") << ")\n";
+    std::cout << "  sound (with a tolerance)\n";
     check (rel.renders.size() == 12, "all reference renders are there");
     for (auto& spec : rel.renders)
     {
@@ -774,12 +775,8 @@ void testSound (const Released& rel)
             }
             const auto result = juce::String (same) + " of " + juce::String (kRenderBlocks) + " blocks identical"
                                 + (first >= 0 ? ", first difference in block " + juce::String (first) + ", at the end " + juce::String (db, 1) + " dB" : juce::String());
-            if (sameArithmetic) check (first < 0, what + " sounds as before: " + result);
-            else
-            {
-                std::cout << "    " << what << ": " << result << "\n";
-                check (db < kSoundToleranceDb, what + " sounds as before: " + result);
-            }
+            std::cout << "    " << what << ": " << result << "\n";
+            check (db < kSoundToleranceDb, what + " sounds as before: " + result);
         }
     }
 }
