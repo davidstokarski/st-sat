@@ -438,6 +438,10 @@ struct SnapshotApp : juce::JUCEApplicationBase
                 if (panel->onSpaceDetail) panel->onSpaceDetail();
         } });
         snap->jobs.push_back ({ {}, "11_modulation_closed_small", 0.75f });
+        // the shell's update popup (it comes by itself when the website has a newer version, but never in tests)
+        const auto updatePopup = [] (juce::Component& ed) { dynamic_cast<StSatEditor&> (ed).showUpdateNotice ("9.9.9"); };
+        snap->jobs.push_back ({ [&p] { p.presets.loadPreset (0); }, "30_update_popup", 1.0f, updatePopup });
+        snap->jobs.push_back ({ {}, "31_update_popup_small", 0.75f, updatePopup });
         snap->jobs.push_back ({ [&p, modulated]
         {
             modulated();
