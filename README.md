@@ -1,6 +1,6 @@
 # ST Sat
 
-Multiband saturation with upward + downward dynamics and per-band reverb. VST3 and AU for macOS (Apple Silicon + Intel), VST3 for Windows.
+Multiband saturation with upward + downward dynamics and per-band reverb. VST3 and AU for macOS (Apple Silicon + Intel), VST3 for Windows and Linux.
 Built on [st-shell](https://github.com/davidstokarski/st-shell).
 
 ![ST Sat](docs/screenshot.png)
@@ -9,6 +9,7 @@ Built on [st-shell](https://github.com/davidstokarski/st-shell).
 
 **[⬇ Download ST Sat for macOS (VST3 + AU)](https://github.com/davidstokarski/st-sat/releases/latest/download/ST-Sat-macOS.zip)**
 · **[⬇ Download ST Sat for Windows (VST3)](https://github.com/davidstokarski/st-sat/releases/latest/download/ST-Sat-Windows.zip)**
+· **[⬇ Download ST Sat for Linux (VST3)](https://github.com/davidstokarski/st-sat/releases/latest/download/ST-Sat-Linux.tar.gz)**
 — or pick a version on the [Releases page](https://github.com/davidstokarski/st-sat/releases).
 
 On macOS the zip contains `ST Sat.vst3` and `ST Sat.component`:
@@ -23,6 +24,9 @@ On macOS the zip contains `ST Sat.vst3` and `ST Sat.component`:
 
 On Windows (64-bit, VST3), extract the zip and run `Install.cmd`, or copy `ST Sat.vst3` to
 `C:\Program Files\Common Files\VST3\`. The builds aren't code-signed yet: if Windows warns you, choose More info, then Run anyway.
+
+On Linux (64-bit Intel / AMD, VST3; Ubuntu 22.04, Debian 12, Fedora 36 or newer), extract the archive and run `./install.sh`,
+or copy `ST Sat.vst3` to `~/.vst3/`.
 
 (The repository is private, so the link works when you're signed in to GitHub with access.)
 
