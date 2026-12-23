@@ -6,11 +6,17 @@
 //   process (x, ctx)  - one sample of one channel
 //   curve (x, ctx)    - static, stateless approximation of the transfer curve (UI)
 // Levels are raw here; per-style unity trims and auto-gain live in SaturationCalibration.h.
+//
+// Tube, Tape, Saturation, Amp and the transistor / diode clippers are chains of the shell's analog parts
+// (st_shell/dsp/Analog.h): solved device curves without fold-back, resting points that move, tape and iron with a memory.
+// -18 dBFS RMS is their nominal level at drive 0. Soft Clip, Hard Clip and the FX are meant to be exact and stay plain maths.
 
 #include "SaturationDetail.h"
 
 namespace stsat::detail
 {
+
+namespace analog = st::dsp::analog;
 
 struct Setup
 {
@@ -29,230 +35,238 @@ struct FrameCtx
 using SvfT = Svf::Type;
 
 //==============================================================================
+/** One or two channels of one style on their way through its chain: each call runs one part over the whole piece (at most
+    64 samples), filters with their block forms, everything else sample by sample. */
+template <typename Style, int channels>
+struct Piece
+{
+    static constexpr int numChannels = channels;
+    Style* s[2];
+    float* x[2];
+    int n;
+
+    void filter (Svf Style::* f) const noexcept
+    {
+        if constexpr (channels > 1) Svf::processStereo (s[0]->*f, s[1]->*f, x[0], x[1], n);
+        else                        (s[0]->*f).processMono (x[0], n);
+    }
+    void lowPass (OnePole Style::* f) const noexcept
+    {
+        if constexpr (channels > 1) OnePole::processLpStereo (s[0]->*f, s[1]->*f, x[0], x[1], n);
+        else                        (s[0]->*f).processLpMono (x[0], n);
+    }
+    void highPass (OnePole Style::* f) const noexcept
+    {
+        if constexpr (channels > 1) OnePole::processHpStereo (s[0]->*f, s[1]->*f, x[0], x[1], n);
+        else                        (s[0]->*f).processHpMono (x[0], n);
+    }
+    /** Any of the shell's analog parts with a Spec. */
+    template <typename Part>
+    void through (Part Style::* part, typename Part::Spec Style::* spec) const noexcept
+    {
+        for (int c = 0; c < channels; ++c) (s[c]->*part).run (s[c]->*spec, x[c], n);
+    }
+    void bend (analog::Bend Style::* b, const analog::Curve& curve) const noexcept
+    {
+        for (int c = 0; c < channels; ++c) (s[c]->*b).run (curve, x[c], n);
+    }
+    void gain (float g) const noexcept
+    {
+        for (int c = 0; c < channels; ++c) for (int i = 0; i < n; ++i) x[c][i] *= g;
+    }
+    /** fn (style of the channel, sample) -> sample */
+    template <typename Fn>
+    void each (Fn&& fn) const noexcept
+    {
+        float* const a = x[0];
+        if constexpr (channels > 1)
+        {
+            float* const b = x[1];
+            for (int i = 0; i < n; ++i) { a[i] = fn (*s[0], a[i]); b[i] = fn (*s[1], b[i]); }
+        }
+        else for (int i = 0; i < n; ++i) a[i] = fn (*s[0], a[i]);
+    }
+    /** Takes what is below the filter's corner out of the piece and into `low`; the rest stays. */
+    void split (OnePole Style::* f, float (&low)[2][64]) const noexcept
+    {
+        for (int c = 0; c < channels; ++c) std::copy (x[c], x[c] + n, low[c]);
+        if constexpr (channels > 1) OnePole::processLpStereo (s[0]->*f, s[1]->*f, low[0], low[1], n);
+        else                        (s[0]->*f).processLpMono (low[0], n);
+        for (int c = 0; c < channels; ++c) for (int i = 0; i < n; ++i) x[c][i] -= low[c][i];
+    }
+    /** ...and puts it back, through a bend of its own. */
+    void join (float (&low)[2][64], float lowGain, analog::Bend Style::* b, const analog::Curve& curve, float highGain) const noexcept
+    {
+        for (int c = 0; c < channels; ++c)
+        {
+            for (int i = 0; i < n; ++i) low[c][i] *= lowGain;
+            (s[c]->*b).run (curve, low[c], n);
+            for (int i = 0; i < n; ++i) x[c][i] = highGain * x[c][i] + low[c][i];
+        }
+    }
+};
+
+/** A style only writes `template <typename P> static void chain (const P&, const FrameCtx&)`; every way of running it
+    (blocks, one sample inside a feedback loop, mono, stereo) is this one chain. */
+template <typename Style>
+struct Chained
+{
+    float process (float x, const FrameCtx& c) noexcept
+    {
+        processBlockMono (&x, 1, c);
+        return x;
+    }
+    void processBlockMono (float* x, int n, const FrameCtx& c) noexcept
+    {
+        auto& me = static_cast<Style&> (*this);
+        me.sync (c);
+        Style::chain (Piece<Style, 1> { { &me, nullptr }, { x, nullptr }, n }, c);
+    }
+    void processBlockStereo (Style& r, float* x0, float* x1, int n, const FrameCtx& c) noexcept
+    {
+        auto& me = static_cast<Style&> (*this);
+        me.sync (c);
+        r.sync (c);
+        Style::chain (Piece<Style, 2> { { &me, &r }, { x0, x1 }, n }, c);
+    }
+    void sync (const FrameCtx&) noexcept {}
+};
+
+/** The stray capacitance behind a tube: its corner comes down as the drive goes up. */
+struct Miller
+{
+    double from = 40000.0, range = 18000.0, fs = 48000.0;
+    uint32_t seen = 0;
+    void prepare (double hz, double less, double rate) noexcept { from = hz; range = less; fs = rate; seen = 0; }
+    void sync (OnePole& f, const FrameCtx& c) noexcept { if (c.version != seen) { seen = c.version; f.setCutoff (from - range * c.t, fs); } }
+};
+
+//==============================================================================
 // TUBE
 
-struct CleanTriode
+struct CleanTriode : Chained<CleanTriode>
 {
+    static inline const analog::Curve tube = analog::triode();
+    static constexpr float in = 0.85f;
+    analog::Stage::Spec spec;
+    analog::Stage stage;
     OnePole miller;
-    double fs = 48000.0;
-    uint32_t seen = 0;
+    Miller stray;
 
-    void prepare (const Setup& s) noexcept { fs = s.fs; seen = 0; reset(); }
-    void reset() noexcept { miller.reset(); }
-    void sync (const FrameCtx& c) noexcept { if (c.version != seen) { seen = c.version; miller.setCutoff (40000.0 - 18000.0 * c.t, fs); } }
-
-    static float core (float x, const FrameCtx& c) noexcept { return triode (0.55f * c.G * x); }
-
-    float process (float x, const FrameCtx& c) noexcept
+    void prepare (const Setup& s) noexcept
     {
-        sync (c);
-        return (float) miller.lp (core (x, c));
+        spec = analog::Stage::Spec::make (s.fs, tube, 0.9, 0.35, 8.0, 45.0, 0.5, 30.0);
+        stray.prepare (40000.0, 18000.0, s.fs);
+        reset();
     }
+    void reset() noexcept { stage.reset (spec); miller.reset(); }
+    void sync (const FrameCtx& c) noexcept { stray.sync (miller, c); }
 
-    void processBlockMono (float* x, int n, const FrameCtx& c) noexcept
+    template <typename P> static void chain (const P& p, const FrameCtx& c) noexcept
     {
-        using namespace st::dsp;
-        sync (c);
-        const float k = 0.55f * c.G;
-        const Float4 vk = four (k);
-        int i = 0;
-        for (; i + 4 <= n; i += 4) store4 (x + i, triode4 (vk * load4 (x + i)));
-        for (; i < n; ++i) x[i] = triode (k * x[i]);
-        miller.processLpMono (x, n);
+        p.gain (in * c.G);
+        p.through (&CleanTriode::stage, &CleanTriode::spec);
+        p.lowPass (&CleanTriode::miller);
     }
-
-    void processBlockStereo (CleanTriode& r, float* x0, float* x1, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        sync (c); r.sync (c);
-        const float k = 0.55f * c.G;
-        const Float4 vk = four (k);
-        int i = 0;
-        for (; i + 4 <= n; i += 4)
-        {
-            store4 (x0 + i, triode4 (vk * load4 (x0 + i)));
-            store4 (x1 + i, triode4 (vk * load4 (x1 + i)));
-        }
-        for (; i < n; ++i) { x0[i] = triode (k * x0[i]); x1[i] = triode (k * x1[i]); }
-        OnePole::processLpStereo (miller, r.miller, x0, x1, n);
-    }
-
-    static float curve (float x, const FrameCtx& c) noexcept { return core (x, c); }
+    static float curve (float x, const FrameCtx& c) noexcept { return tube.at (in * c.G * x); }
 };
 
-struct WarmValve
+struct WarmValve : Chained<WarmValve>
 {
+    static inline const analog::Curve first = analog::triode (0.15f), second = analog::mellowTriode (0.0f, 0.95f);
+    static constexpr float in = 1.45f;
     Svf preLow, postLow;
+    analog::Stage::Spec spec1, spec2;
+    analog::Stage stage1, stage2;
+    analog::Iron::Spec ironSpec;
+    analog::Iron iron;
     OnePole couple, miller;
-    double fs = 48000.0;
-    uint32_t seen = 0;
+    Miller stray;
 
     void prepare (const Setup& s) noexcept
     {
-        fs = s.fs; seen = 0;
-        preLow.set (SvfT::lowShelf, 220.0, 0.7, 3.5, fs);
-        postLow.set (SvfT::lowShelf, 220.0, 0.7, -3.5, fs);
-        couple.setCutoff (18.0, fs);
+        preLow.set (SvfT::lowShelf, 220.0, 0.7, 3.5, s.fs);
+        postLow.set (SvfT::lowShelf, 220.0, 0.7, -3.5, s.fs);
+        spec1 = analog::Stage::Spec::make (s.fs, first, 0.7, 0.4, 10.0, 45.0, 0.8, 30.0);
+        spec2 = analog::Stage::Spec::make (s.fs, second, 1.0, 0.25, 12.0, 48.0, 0.4, 35.0);
+        ironSpec = analog::Iron::Spec::make (s.fs, 0.55, 45.0);
+        couple.setCutoff (12.0, s.fs);
+        stray.prepare (26000.0, 13000.0, s.fs);
         reset();
     }
-
-    void reset() noexcept { preLow.reset(); postLow.reset(); couple.reset(); miller.reset(); }
-    void sync (const FrameCtx& c) noexcept { if (c.version != seen) { seen = c.version; miller.setCutoff (24000.0 - 13000.0 * c.t, fs); } }
-
-    static float stage2 (float y) noexcept { return -triode (-1.7f * y) * (1.0f / 1.7f); }
-    static st::dsp::Float4 stage2_4 (st::dsp::Float4 y) noexcept { return -triode4 (st::dsp::four (-1.7f) * y) * st::dsp::four (1.0f / 1.7f); }
-
-    float process (float x, const FrameCtx& c) noexcept
+    void reset() noexcept
     {
-        sync (c);
-        float y = triode (0.75f * c.G * preLow (x));
-        y = stage2 ((float) couple.hp (y));
-        return postLow ((float) miller.lp (y));
+        preLow.reset(); postLow.reset(); couple.reset(); miller.reset();
+        stage1.reset (spec1); stage2.reset (spec2); iron.reset (ironSpec);
     }
+    void sync (const FrameCtx& c) noexcept { stray.sync (miller, c); }
 
-    void processBlockMono (float* x, int n, const FrameCtx& c) noexcept
+    template <typename P> static void chain (const P& p, const FrameCtx& c) noexcept
     {
-        using namespace st::dsp;
-        sync (c);
-        preLow.processMono (x, n);
-        const float k = 0.75f * c.G;
-        const Float4 vk = four (k);
-        int i = 0;
-        for (; i + 4 <= n; i += 4) store4 (x + i, triode4 (vk * load4 (x + i)));
-        for (; i < n; ++i) x[i] = triode (k * x[i]);
-        couple.processHpMono (x, n);
-        for (i = 0; i + 4 <= n; i += 4) store4 (x + i, stage2_4 (load4 (x + i)));
-        for (; i < n; ++i) x[i] = stage2 (x[i]);
-        miller.processLpMono (x, n);
-        postLow.processMono (x, n);
+        p.filter (&WarmValve::preLow);
+        p.gain (in * c.G);
+        p.through (&WarmValve::stage1, &WarmValve::spec1);
+        p.highPass (&WarmValve::couple);
+        p.through (&WarmValve::stage2, &WarmValve::spec2);
+        p.through (&WarmValve::iron, &WarmValve::ironSpec);
+        p.lowPass (&WarmValve::miller);
+        p.filter (&WarmValve::postLow);
     }
-
-    void processBlockStereo (WarmValve& r, float* x0, float* x1, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        sync (c); r.sync (c);
-        Svf::processStereo (preLow, r.preLow, x0, x1, n);
-        const float k = 0.75f * c.G;
-        const Float4 vk = four (k);
-        int i = 0;
-        for (; i + 4 <= n; i += 4) { store4 (x0 + i, triode4 (vk * load4 (x0 + i))); store4 (x1 + i, triode4 (vk * load4 (x1 + i))); }
-        for (; i < n; ++i) { x0[i] = triode (k * x0[i]); x1[i] = triode (k * x1[i]); }
-        OnePole::processHpStereo (couple, r.couple, x0, x1, n);
-        for (i = 0; i + 4 <= n; i += 4) { store4 (x0 + i, stage2_4 (load4 (x0 + i))); store4 (x1 + i, stage2_4 (load4 (x1 + i))); }
-        for (; i < n; ++i) { x0[i] = stage2 (x0[i]); x1[i] = stage2 (x1[i]); }
-        OnePole::processLpStereo (miller, r.miller, x0, x1, n);
-        Svf::processStereo (postLow, r.postLow, x0, x1, n);
-    }
-
-    static float curve (float x, const FrameCtx& c) noexcept { return stage2 (triode (0.75f * c.G * x)); }
+    static float curve (float x, const FrameCtx& c) noexcept { return second.at (first.at (in * c.G * x)); }
 };
 
-struct PushedValve
+struct PushedValve : Chained<PushedValve>
 {
-    Env grid, supply;
+    static inline const analog::Curve first = analog::triode (0.3f), second = analog::triode (0.0f, 1.0f), output = analog::pushPull (1.0f);
+    static constexpr float in = 2.7f;
+    analog::Stage::Spec spec1, spec2;
+    analog::Stage stage1, stage2;
+    analog::Power::Spec powerSpec;
+    analog::Power power;
+    analog::Iron::Spec ironSpec;
+    analog::Iron iron;
     OnePole couple, miller;
-    double fs = 48000.0;
-    uint32_t seen = 0;
-    float gridOff = 0.0f;
+    Miller stray;
 
     void prepare (const Setup& s) noexcept
     {
-        fs = s.fs; seen = 0;
-        grid.set (5.0, 250.0, fs);
-        supply.set (30.0, 350.0, fs);
-        couple.setCutoff (30.0, fs);
-        gridOff = smax (-0.2f, 0.05f);
+        spec1 = analog::Stage::Spec::make (s.fs, first, 0.35, 0.7, 9.0, 48.0, 0.8, 25.0);
+        spec2 = analog::Stage::Spec::make (s.fs, second, 0.7, 0.4, 10.0, 45.0, 0.4, 30.0);
+        powerSpec = analog::Power::Spec::make (s.fs, output, 0.9, 25.0, 260.0);
+        ironSpec = analog::Iron::Spec::make (s.fs, 0.8, 55.0);
+        couple.setCutoff (25.0, s.fs);
+        stray.prepare (22000.0, 12000.0, s.fs);
         reset();
     }
-
-    void reset() noexcept { grid.reset(); supply.reset(); couple.reset(); miller.reset(); }
-    void sync (const FrameCtx& c) noexcept { if (c.version != seen) { seen = c.version; miller.setCutoff (20000.0 - 11000.0 * c.t, fs); } }
-
-    float process (float x, const FrameCtx& c) noexcept
+    void reset() noexcept
     {
-        sync (c);
-
-        // grid current charges the coupling cap -> bias slides towards cutoff under load
-        const float v = 1.3f * c.G * x - 0.7f * grid.value();
-        grid.tick (std::max (0.0f, smax (v - 0.2f, 0.05f) - gridOff));
-        float y = (float) couple.hp (triode (v));
-        y = -triode (-1.8f * y) * (1.0f / 1.8f);
-
-        // power supply sag: the output ceiling drops with sustained load
-        const float sag = supply.tick (y * y);
-        const float denom = 1.0f + 1.2f * std::sqrt (sag);
-        y = algSat (y * denom) / denom;
-        return (float) miller.lp (y);
+        couple.reset(); miller.reset();
+        stage1.reset (spec1); stage2.reset (spec2); power.reset (powerSpec); iron.reset (ironSpec);
     }
+    void sync (const FrameCtx& c) noexcept { stray.sync (miller, c); }
 
-    void processBlockMono (float* x, int n, const FrameCtx& c) noexcept
+    template <typename P> static void chain (const P& p, const FrameCtx& c) noexcept
     {
-        using namespace st::dsp;
-        sync (c);
-        const float k = 1.3f * c.G, off = gridOff;
-        for (int i = 0; i < n; ++i)
-        {
-            const float v = k * x[i] - 0.7f * grid.value();
-            grid.tick (std::max (0.0f, smax (v - 0.2f, 0.05f) - off));
-            x[i] = triode (v);
-        }
-        couple.processHpMono (x, n);
-        int i = 0;
-        for (; i + 4 <= n; i += 4) store4 (x + i, -triode4 (four (-1.8f) * load4 (x + i)) * four (1.0f / 1.8f));
-        for (; i < n; ++i) x[i] = -triode (-1.8f * x[i]) * (1.0f / 1.8f);
-        for (i = 0; i < n; ++i)
-        {
-            const float y = x[i];
-            const float denom = 1.0f + 1.2f * std::sqrt (supply.tick (y * y));
-            x[i] = algSat (y * denom) / denom;
-        }
-        miller.processLpMono (x, n);
+        p.gain (in * c.G);
+        p.through (&PushedValve::stage1, &PushedValve::spec1);
+        p.highPass (&PushedValve::couple);
+        p.through (&PushedValve::stage2, &PushedValve::spec2);
+        p.gain (0.8f);
+        p.through (&PushedValve::power, &PushedValve::powerSpec);
+        p.through (&PushedValve::iron, &PushedValve::ironSpec);
+        p.lowPass (&PushedValve::miller);
     }
-
-    void processBlockStereo (PushedValve& r, float* x0, float* x1, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        sync (c); r.sync (c);
-        const float k = 1.3f * c.G, off = gridOff;
-        for (int i = 0; i < n; ++i)
-        {
-            const float v0 = k * x0[i] - 0.7f * grid.value();
-            const float v1 = k * x1[i] - 0.7f * r.grid.value();
-            grid.tick (std::max (0.0f, smax (v0 - 0.2f, 0.05f) - off));
-            r.grid.tick (std::max (0.0f, smax (v1 - 0.2f, 0.05f) - off));
-            x0[i] = triode (v0); x1[i] = triode (v1);
-        }
-        OnePole::processHpStereo (couple, r.couple, x0, x1, n);
-        int i = 0;
-        for (; i + 4 <= n; i += 4)
-        {
-            store4 (x0 + i, -triode4 (four (-1.8f) * load4 (x0 + i)) * four (1.0f / 1.8f));
-            store4 (x1 + i, -triode4 (four (-1.8f) * load4 (x1 + i)) * four (1.0f / 1.8f));
-        }
-        for (; i < n; ++i) { x0[i] = -triode (-1.8f * x0[i]) * (1.0f / 1.8f); x1[i] = -triode (-1.8f * x1[i]) * (1.0f / 1.8f); }
-        for (i = 0; i < n; ++i)
-        {
-            const float y0 = x0[i], y1 = x1[i];
-            const float d0 = 1.0f + 1.2f * std::sqrt (supply.tick (y0 * y0));
-            const float d1 = 1.0f + 1.2f * std::sqrt (r.supply.tick (y1 * y1));
-            x0[i] = algSat (y0 * d0) / d0;
-            x1[i] = algSat (y1 * d1) / d1;
-        }
-        OnePole::processLpStereo (miller, r.miller, x0, x1, n);
-    }
-
-    static float curve (float x, const FrameCtx& c) noexcept
-    {
-        float y = triode (1.3f * c.G * x);
-        y = -triode (-1.8f * y) * (1.0f / 1.8f);
-        return algSat (y);
-    }
+    static float curve (float x, const FrameCtx& c) noexcept { return output.at (0.8f * second.at (first.at (in * c.G * x))); }
 };
 
-struct GlassRadio
+struct GlassRadio : Chained<GlassRadio>
 {
+    static inline const analog::Curve first = analog::triode (0.2f), output = analog::pentode (-0.05f, 1.15f);
+    static constexpr float in = 2.0f;
     Svf hp, bell, lp;
     OnePole postLp, postHp;
+    analog::Stage::Spec spec1, spec2;
+    analog::Stage stage1, stage2;
 
     void prepare (const Setup& s) noexcept
     {
@@ -261,951 +275,437 @@ struct GlassRadio
         lp.set (SvfT::lowpass, 4800.0, 0.85, 0.0, s.fs);
         postLp.setCutoff (6500.0, s.fs);
         postHp.setCutoff (180.0, s.fs);
+        spec1 = analog::Stage::Spec::make (s.fs, first, 0.6, 0.5, 6.0, 45.0, 0.6, 20.0);
+        spec2 = analog::Stage::Spec::make (s.fs, output, 0.5, 0.35, 6.0, 45.0, 0.3, 20.0);
         reset();
     }
-
-    void reset() noexcept { hp.reset(); bell.reset(); lp.reset(); postLp.reset(); postHp.reset(); }
-
-    static float core (float x, float G) noexcept { return asymAlg (triode (1.8f * G * x), 0.9f, 1.2f); }
-
-    float process (float x, const FrameCtx& c) noexcept
+    void reset() noexcept
     {
-        const float f = lp (bell (hp (x)));
-        return (float) postHp.hp (postLp.lp (core (f, c.G)));
+        hp.reset(); bell.reset(); lp.reset(); postLp.reset(); postHp.reset();
+        stage1.reset (spec1); stage2.reset (spec2);
     }
-
-    void processBlockMono (float* x, int n, const FrameCtx& c) noexcept
+    template <typename P> static void chain (const P& p, const FrameCtx& c) noexcept
     {
-        using namespace st::dsp;
-        hp.processMono (x, n); bell.processMono (x, n); lp.processMono (x, n);
-        const float k = 1.8f * c.G;
-        const Float4 vk = four (k), kp = four (0.9f), kn = four (1.2f);
-        int i = 0;
-        for (; i + 4 <= n; i += 4) store4 (x + i, asymAlg4 (triode4 (vk * load4 (x + i)), kp, kn));
-        for (; i < n; ++i) x[i] = core (x[i], c.G);
-        postLp.processLpMono (x, n); postHp.processHpMono (x, n);
+        p.filter (&GlassRadio::hp); p.filter (&GlassRadio::bell); p.filter (&GlassRadio::lp);
+        p.gain (in * c.G);
+        p.through (&GlassRadio::stage1, &GlassRadio::spec1);
+        p.through (&GlassRadio::stage2, &GlassRadio::spec2);
+        p.lowPass (&GlassRadio::postLp);
+        p.highPass (&GlassRadio::postHp);
     }
-
-    void processBlockStereo (GlassRadio& r, float* x0, float* x1, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        Svf::processStereo (hp, r.hp, x0, x1, n);
-        Svf::processStereo (bell, r.bell, x0, x1, n);
-        Svf::processStereo (lp, r.lp, x0, x1, n);
-        const float k = 1.8f * c.G;
-        const Float4 vk = four (k), kp = four (0.9f), kn = four (1.2f);
-        int i = 0;
-        for (; i + 4 <= n; i += 4)
-        {
-            store4 (x0 + i, asymAlg4 (triode4 (vk * load4 (x0 + i)), kp, kn));
-            store4 (x1 + i, asymAlg4 (triode4 (vk * load4 (x1 + i)), kp, kn));
-        }
-        for (; i < n; ++i) { x0[i] = core (x0[i], c.G); x1[i] = core (x1[i], c.G); }
-        OnePole::processLpStereo (postLp, r.postLp, x0, x1, n);
-        OnePole::processHpStereo (postHp, r.postHp, x0, x1, n);
-    }
-
-    static float curve (float x, const FrameCtx& c) noexcept { return core (x, c.G); }
+    static float curve (float x, const FrameCtx& c) noexcept { return output.at (first.at (in * c.G * x)); }
 };
 
-struct PentodeEdge
+struct PentodeEdge : Chained<PentodeEdge>
 {
+    static inline const analog::Curve tube = analog::pentode (0.12f, 1.2f);
+    static constexpr float in = 0.95f;
     Svf preHi, preMid, postHi;
-    Env screen;
-    float off = 0.0f, kcOff = 0.0f;
-    static constexpr float bias = 0.08f;
+    analog::Stage::Spec spec;
+    analog::Stage stage;
+    analog::Power::Spec screenSpec;
+    analog::Power screen;          // the screen grid's supply gives way like a small power stage's
 
     void prepare (const Setup& s) noexcept
     {
         preHi.set (SvfT::highShelf, 2400.0, 0.7, 6.0, s.fs);
         preMid.set (SvfT::bell, 1000.0, 0.8, 2.0, s.fs);
         postHi.set (SvfT::highShelf, 2400.0, 0.7, -4.5, s.fs);
-        screen.set (1.5, 90.0, s.fs);
-        kcOff = kneeClipOff (0.75f, 0.95f, 0.22f);
-        off = kneeClip (bias, 0.75f, 0.95f, 0.22f, kcOff);
+        spec = analog::Stage::Spec::make (s.fs, tube, 0.55, 0.3, 6.0, 45.0, 0.5, 20.0);
+        screenSpec = analog::Power::Spec::make (s.fs, analog::pushPull (1.7f), 0.7, 6.0, 110.0);
         reset();
     }
+    void reset() noexcept { preHi.reset(); preMid.reset(); postHi.reset(); stage.reset (spec); screen.reset (screenSpec); }
 
-    void reset() noexcept { preHi.reset(); preMid.reset(); postHi.reset(); screen.reset(); }
-
-    float process (float x, const FrameCtx& c) noexcept
+    template <typename P> static void chain (const P& p, const FrameCtx& c) noexcept
     {
-        float v = 1.1f * c.G * preMid (preHi (x));
-        v /= (1.0f + 0.3f * screen.value());   // screen-grid compression
-        screen.tick (std::abs (v));
-        return postHi (kneeClip (v + bias, 0.75f, 0.95f, 0.22f, kcOff) - off);
+        p.filter (&PentodeEdge::preHi); p.filter (&PentodeEdge::preMid);
+        p.gain (in * c.G);
+        p.through (&PentodeEdge::stage, &PentodeEdge::spec);
+        p.through (&PentodeEdge::screen, &PentodeEdge::screenSpec);
+        p.filter (&PentodeEdge::postHi);
     }
-
-    void processBlockMono (float* x, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        preHi.processMono (x, n); preMid.processMono (x, n);
-        const float k = 1.1f * c.G;
-        for (int i = 0; i < n; ++i)
-        {
-            float v = k * x[i] / (1.0f + 0.3f * screen.value());
-            screen.tick (std::abs (v));
-            x[i] = v + bias;
-        }
-        const Float4 tp = four (0.75f), tn = four (0.95f), k2 = four (0.22f * 0.22f), vo = four (kcOff - off);
-        int i = 0;
-        for (; i + 4 <= n; i += 4) store4 (x + i, kneeClip4 (load4 (x + i), tp, tn, k2, vo));
-        for (; i < n; ++i) x[i] = kneeClip (x[i], 0.75f, 0.95f, 0.22f, kcOff) - off;
-        postHi.processMono (x, n);
-    }
-
-    void processBlockStereo (PentodeEdge& r, float* x0, float* x1, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        Svf::processStereo (preHi, r.preHi, x0, x1, n);
-        Svf::processStereo (preMid, r.preMid, x0, x1, n);
-        const float k = 1.1f * c.G;
-        for (int i = 0; i < n; ++i)
-        {
-            const float v0 = k * x0[i] / (1.0f + 0.3f * screen.value());
-            const float v1 = k * x1[i] / (1.0f + 0.3f * r.screen.value());
-            screen.tick (std::abs (v0)); r.screen.tick (std::abs (v1));
-            x0[i] = v0 + bias; x1[i] = v1 + bias;
-        }
-        const Float4 tp = four (0.75f), tn = four (0.95f), k2 = four (0.22f * 0.22f), vo = four (kcOff - off);
-        int i = 0;
-        for (; i + 4 <= n; i += 4)
-        {
-            store4 (x0 + i, kneeClip4 (load4 (x0 + i), tp, tn, k2, vo));
-            store4 (x1 + i, kneeClip4 (load4 (x1 + i), tp, tn, k2, vo));
-        }
-        for (; i < n; ++i)
-        {
-            x0[i] = kneeClip (x0[i], 0.75f, 0.95f, 0.22f, kcOff) - off;
-            x1[i] = kneeClip (x1[i], 0.75f, 0.95f, 0.22f, kcOff) - off;
-        }
-        Svf::processStereo (postHi, r.postHi, x0, x1, n);
-    }
-
-    static float curve (float x, const FrameCtx& c) noexcept
-    {
-        return kneeClip (1.1f * c.G * x + bias, 0.75f, 0.95f, 0.22f) - kneeClip (bias, 0.75f, 0.95f, 0.22f);
-    }
+    static float curve (float x, const FrameCtx& c) noexcept { return tube.at (in * c.G * x); }
 };
 
 //==============================================================================
 // TAPE
+// Record EQ -> four depths of coating (highs only fit on the surface, which saturates first) -> playback EQ, head bump, gap.
+// The record EQ makes up for what the deeper layers don't hold, so small signals come back flat and loud highs do not.
 
-struct SoftTape
+struct SoftTape : Chained<SoftTape>
 {
-    Svf pre, post, bump;
-    OnePole hfLoss;
-    Hysteresis hyst;
-    Env level;
-    BiasedAlg sat;
+    static constexpr float in = 0.5f;
+    Svf record, playback, bump, gap;
+    analog::Magnetic::Spec spec;
+    analog::Magnetic tape;
 
+    static analog::Magnetic::Spec coating (double fs) noexcept
+    {
+        return analog::Magnetic::Spec::make (fs, { 1.5f, 1.05f, 0.72f, 0.45f }, { 0.42f, 0.27f, 0.19f, 0.12f },
+                                             { 0.0, 14000.0, 7000.0, 3500.0 }, 0.3, 14000.0, 0.05);
+    }
     void prepare (const Setup& s) noexcept
     {
-        sat.set (0.04f);
-        pre.set (SvfT::highShelf, 3500.0, 0.6, 5.0, s.fs);
-        post.set (SvfT::highShelf, 3500.0, 0.6, -5.0, s.fs);
-        bump.set (SvfT::bell, 65.0, 0.9, 1.2, s.fs);
-        hfLoss.setCutoff (20000.0, s.fs);
-        hyst.prepare (s.fs);
-        level.set (5.0, 120.0, s.fs);
+        spec = coating (s.fs);
+        record.set (SvfT::highShelf, 5200.0, 0.55, 9.0, s.fs);
+        playback.set (SvfT::highShelf, 4800.0, 0.55, -5.2, s.fs);
+        bump.set (SvfT::bell, 62.0, 0.9, 1.4, s.fs);
+        gap.set (SvfT::lowpass, 24000.0, 0.62, 0.0, s.fs);
         reset();
     }
+    void reset() noexcept { record.reset(); playback.reset(); bump.reset(); gap.reset(); tape.reset (spec); }
 
-    void reset() noexcept { pre.reset(); post.reset(); bump.reset(); hfLoss.reset(); hyst.reset(); level.reset(); }
-
-    float process (float x, const FrameCtx& c) noexcept
+    template <typename P> static void chain (const P& p, const FrameCtx& c) noexcept
     {
-        const float u = 0.55f * c.G * pre (x);
-        const float e = level.tick (std::abs (u));
-        const float m = hyst.tick (u, 0.12f * e + 1.0e-6f);
-        const float y = sat (0.85f * u + 0.15f * m);
-        return (float) hfLoss.lp (bump (post (y)));
+        p.gain (in * c.G);
+        p.filter (&SoftTape::record);
+        p.through (&SoftTape::tape, &SoftTape::spec);
+        p.filter (&SoftTape::playback); p.filter (&SoftTape::bump); p.filter (&SoftTape::gap);
     }
-
-    void processBlockMono (float* x, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        pre.processMono (x, n);
-        const float k = 0.55f * c.G;
-        for (int i = 0; i < n; ++i)
-        {
-            const float u = k * x[i];
-            const float e = level.tick (std::abs (u));
-            x[i] = 0.85f * u + 0.15f * hyst.tick (u, 0.12f * e + 1.0e-6f);
-        }
-        int i = 0;
-        for (; i + 4 <= n; i += 4) store4 (x + i, sat.apply4 (load4 (x + i)));
-        for (; i < n; ++i) x[i] = sat (x[i]);
-        post.processMono (x, n); bump.processMono (x, n); hfLoss.processLpMono (x, n);
-    }
-
-    void processBlockStereo (SoftTape& r, float* x0, float* x1, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        Svf::processStereo (pre, r.pre, x0, x1, n);
-        const float k = 0.55f * c.G;
-        for (int i = 0; i < n; ++i)
-        {
-            const float u0 = k * x0[i], u1 = k * x1[i];
-            const float e0 = level.tick (std::abs (u0)), e1 = r.level.tick (std::abs (u1));
-            x0[i] = 0.85f * u0 + 0.15f * hyst.tick (u0, 0.12f * e0 + 1.0e-6f);
-            x1[i] = 0.85f * u1 + 0.15f * r.hyst.tick (u1, 0.12f * e1 + 1.0e-6f);
-        }
-        int i = 0;
-        for (; i + 4 <= n; i += 4) { store4 (x0 + i, sat.apply4 (load4 (x0 + i))); store4 (x1 + i, sat.apply4 (load4 (x1 + i))); }
-        for (; i < n; ++i) { x0[i] = sat (x0[i]); x1[i] = sat (x1[i]); }
-        Svf::processStereo (post, r.post, x0, x1, n);
-        Svf::processStereo (bump, r.bump, x0, x1, n);
-        OnePole::processLpStereo (hfLoss, r.hfLoss, x0, x1, n);
-    }
-
-    static float curve (float x, const FrameCtx& c) noexcept { return algSat (0.55f * c.G * x); }
+    static float curve (float x, const FrameCtx& c) noexcept { static const auto s = coating (96000.0); return s.at (in * c.G * x); }
 };
 
-struct HotTape
+struct HotTape : Chained<HotTape>
 {
-    Svf pre, post, bump, dip;
-    OnePole dyn;
-    Hysteresis hyst;
-    Env level, hfEnv;
-    BiasedAlg sat;
-    double piOverFs = 0.0, fcMax = 21000.0;
+    static constexpr float in = 1.05f;
+    Svf record, playback, bump, dip, gap;
+    analog::Magnetic::Spec spec;
+    analog::Magnetic tape;
+    analog::Iron::Spec ironSpec;
+    analog::Iron iron;                  // the machine's output transformer
 
+    static analog::Magnetic::Spec coating (double fs) noexcept
+    {
+        return analog::Magnetic::Spec::make (fs, { 1.7f, 1.1f, 0.7f, 0.4f }, { 0.4f, 0.28f, 0.2f, 0.12f },
+                                             { 0.0, 10000.0, 5000.0, 2500.0 }, 0.45, 9000.0, 0.12);
+    }
     void prepare (const Setup& s) noexcept
     {
-        pre.set (SvfT::highShelf, 3000.0, 0.6, 8.0, s.fs);
-        post.set (SvfT::highShelf, 3000.0, 0.6, -8.0, s.fs);
-        bump.set (SvfT::bell, 55.0, 1.3, 2.5, s.fs);
+        spec = coating (s.fs);
+        record.set (SvfT::highShelf, 4200.0, 0.55, 11.0, s.fs);
+        playback.set (SvfT::highShelf, 4200.0, 0.55, -7.0, s.fs);
+        bump.set (SvfT::bell, 55.0, 1.2, 2.5, s.fs);
         dip.set (SvfT::bell, 140.0, 1.0, -1.2, s.fs);
-        hyst.prepare (s.fs);
-        level.set (3.0, 100.0, s.fs);
-        hfEnv.set (0.5, 60.0, s.fs);
-        sat.set (0.1f);
-        piOverFs = kPi / s.fs;
-        fcMax = std::min (21000.0, 0.45 * s.fs);
+        gap.set (SvfT::lowpass, 19000.0, 0.62, 0.0, s.fs);
+        ironSpec = analog::Iron::Spec::make (s.fs, 0.6, 50.0);
         reset();
     }
-
     void reset() noexcept
     {
-        pre.reset(); post.reset(); bump.reset(); dip.reset(); dyn.reset();
-        hyst.reset(); level.reset(); hfEnv.reset();
+        record.reset(); playback.reset(); bump.reset(); dip.reset(); gap.reset();
+        tape.reset (spec); iron.reset (ironSpec);
     }
-
-    float process (float x, const FrameCtx& c) noexcept
+    template <typename P> static void chain (const P& p, const FrameCtx& c) noexcept
     {
-        const float u = 1.1f * c.G * pre (x);
-        const float e = level.tick (std::abs (u));
-        const float m = hyst.tick (u, 0.2f * e + 1.0e-6f);
-        float y = post (sat (0.7f * u + 0.3f * m));
-
-        // level-dependent HF loss (self-erasure / HF compression)
-        const float he = hfEnv.tick (std::abs (y));
-        dyn.setG (fastTan (piOverFs * fcMax / (1.0 + 1.5 * he)));
-        y = (float) dyn.lp (y);
-        return dip (bump (y));
+        p.gain (in * c.G);
+        p.filter (&HotTape::record);
+        p.through (&HotTape::tape, &HotTape::spec);
+        p.through (&HotTape::iron, &HotTape::ironSpec);
+        p.filter (&HotTape::playback); p.filter (&HotTape::bump); p.filter (&HotTape::dip); p.filter (&HotTape::gap);
     }
-
-    void processBlockMono (float* x, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        pre.processMono (x, n);
-        const float k = 1.1f * c.G;
-        for (int i = 0; i < n; ++i)
-        {
-            const float u = k * x[i];
-            const float e = level.tick (std::abs (u));
-            x[i] = 0.7f * u + 0.3f * hyst.tick (u, 0.2f * e + 1.0e-6f);
-        }
-        int i = 0;
-        for (; i + 4 <= n; i += 4) store4 (x + i, sat.apply4 (load4 (x + i)));
-        for (; i < n; ++i) x[i] = sat (x[i]);
-        post.processMono (x, n);
-        const double pf = piOverFs * fcMax;
-        for (i = 0; i < n; ++i)
-        {
-            const float he = hfEnv.tick (std::abs (x[i]));
-            dyn.setG (fastTan (pf / (1.0 + 1.5 * he)));
-            x[i] = (float) dyn.lp (x[i]);
-        }
-        bump.processMono (x, n); dip.processMono (x, n);
-    }
-
-    void processBlockStereo (HotTape& r, float* x0, float* x1, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        Svf::processStereo (pre, r.pre, x0, x1, n);
-        const float k = 1.1f * c.G;
-        for (int i = 0; i < n; ++i)
-        {
-            const float u0 = k * x0[i], u1 = k * x1[i];
-            const float e0 = level.tick (std::abs (u0)), e1 = r.level.tick (std::abs (u1));
-            x0[i] = 0.7f * u0 + 0.3f * hyst.tick (u0, 0.2f * e0 + 1.0e-6f);
-            x1[i] = 0.7f * u1 + 0.3f * r.hyst.tick (u1, 0.2f * e1 + 1.0e-6f);
-        }
-        int i = 0;
-        for (; i + 4 <= n; i += 4) { store4 (x0 + i, sat.apply4 (load4 (x0 + i))); store4 (x1 + i, sat.apply4 (load4 (x1 + i))); }
-        for (; i < n; ++i) { x0[i] = sat (x0[i]); x1[i] = sat (x1[i]); }
-        Svf::processStereo (post, r.post, x0, x1, n);
-        const double pf = piOverFs * fcMax;
-        for (i = 0; i < n; ++i)
-        {
-            const float he0 = hfEnv.tick (std::abs (x0[i])), he1 = r.hfEnv.tick (std::abs (x1[i]));
-            dyn.setG (fastTan (pf / (1.0 + 1.5 * he0)));
-            r.dyn.setG (fastTan (pf / (1.0 + 1.5 * he1)));
-            x0[i] = (float) dyn.lp (x0[i]); x1[i] = (float) r.dyn.lp (x1[i]);
-        }
-        Svf::processStereo (bump, r.bump, x0, x1, n);
-        Svf::processStereo (dip, r.dip, x0, x1, n);
-    }
-
-    static float curve (float x, const FrameCtx& c) noexcept
-    {
-        BiasedAlg s; s.set (0.1f);
-        return s (1.1f * c.G * x);
-    }
+    static float curve (float x, const FrameCtx& c) noexcept { static const auto s = coating (96000.0); return s.at (in * c.G * x); }
 };
 
-struct WornCassette
+struct WornCassette : Chained<WornCassette>
 {
-    OnePole hp, dyn;
-    Svf pre, post, lp2, box;
-    Hysteresis hyst;
-    Env level, hfEnv;
-    BiasedAlg sat;
-    double piOverFs = 0.0, fcMax = 12000.0;
+    static constexpr float in = 1.3f;
+    OnePole hp;
+    Svf record, playback, gap, box;
+    analog::Magnetic::Spec spec;
+    analog::Magnetic tape;
+    // what is left of the oxide: the level flickers a little with it, so there is grit on the sound and none in the pauses
+    OnePole grainHp, grainLp;
+    uint32_t seed = 1;
 
+    static analog::Magnetic::Spec coating (double fs) noexcept
+    {
+        return analog::Magnetic::Spec::make (fs, { 1.9f, 1.1f, 0.65f, 0.35f }, { 0.36f, 0.29f, 0.22f, 0.13f },
+                                             { 14000.0, 5500.0, 2800.0, 1400.0 }, 0.6, 4500.0, 0.15);
+    }
     void prepare (const Setup& s) noexcept
     {
+        spec = coating (s.fs);
         hp.setCutoff (45.0, s.fs);
-        pre.set (SvfT::highShelf, 2200.0, 0.6, 9.0, s.fs);
-        post.set (SvfT::highShelf, 2200.0, 0.6, -9.0, s.fs);
-        lp2.set (SvfT::lowpass, 9500.0, 0.65, 0.0, s.fs);
+        record.set (SvfT::highShelf, 2600.0, 0.55, 12.0, s.fs);
+        playback.set (SvfT::highShelf, 2600.0, 0.55, -9.5, s.fs);
+        gap.set (SvfT::lowpass, 9800.0, 0.68, 0.0, s.fs);
         box.set (SvfT::bell, 420.0, 0.8, 1.5, s.fs);
-        hyst.prepare (s.fs);
-        level.set (3.0, 150.0, s.fs);
-        hfEnv.set (0.5, 80.0, s.fs);
-        sat.set (0.12f);
-        piOverFs = kPi / s.fs;
-        fcMax = std::min (12000.0, 0.45 * s.fs);
+        grainHp.setCutoff (30.0, s.fs);
+        grainLp.setCutoff (900.0, s.fs);
+        grainGain = 0.015f * (float) std::sqrt (s.fs / 96000.0);
         reset();
     }
-
     void reset() noexcept
     {
-        hp.reset(); dyn.reset(); pre.reset(); post.reset(); lp2.reset(); box.reset();
-        hyst.reset(); level.reset(); hfEnv.reset();
+        hp.reset(); record.reset(); playback.reset(); gap.reset(); box.reset(); grainHp.reset(); grainLp.reset();
+        tape.reset (spec);
+        seed = 0x2545F491u;
     }
-
-    float process (float x, const FrameCtx& c) noexcept
+    float grain() noexcept
     {
-        const float u = 1.4f * c.G * pre ((float) hp.hp (x));
-        const float e = level.tick (std::abs (u));
-        float z = 0.65f * u + 0.35f * hyst.tick (u, 0.25f * e + 1.0e-6f);
-
-        // worn-oxide grit: small-signal crossover graininess relative to programme level
-        const float w = 0.05f * e + 1.0e-6f;
-        const float r = z / w;
-        z *= 1.0f - 0.3f / (1.0f + r * r);
-
-        float y = post (sat (z));
-        const float he = hfEnv.tick (std::abs (y));
-        dyn.setG (fastTan (piOverFs * fcMax / (1.0 + 3.0 * he)));
-        y = (float) dyn.lp (y);
-        return box (lp2 (y));
+        seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+        return 1.0f + grainGain * (float) grainHp.hp (grainLp.lp ((double) (int32_t) seed * (4.0 / 2147483648.0)));
     }
-
-    void processBlockMono (float* x, int n, const FrameCtx& c) noexcept
+    template <typename P> static void chain (const P& p, const FrameCtx& c) noexcept
     {
-        using namespace st::dsp;
-        hp.processHpMono (x, n); pre.processMono (x, n);
-        const float k = 1.4f * c.G;
-        for (int i = 0; i < n; ++i)
-        {
-            const float u = k * x[i];
-            const float e = level.tick (std::abs (u));
-            float z = 0.65f * u + 0.35f * hyst.tick (u, 0.25f * e + 1.0e-6f);
-            const float rr = z / (0.05f * e + 1.0e-6f);
-            x[i] = z * (1.0f - 0.3f / (1.0f + rr * rr));
-        }
-        int i = 0;
-        for (; i + 4 <= n; i += 4) store4 (x + i, sat.apply4 (load4 (x + i)));
-        for (; i < n; ++i) x[i] = sat (x[i]);
-        post.processMono (x, n);
-        const double pf = piOverFs * fcMax;
-        for (i = 0; i < n; ++i)
-        {
-            const float he = hfEnv.tick (std::abs (x[i]));
-            dyn.setG (fastTan (pf / (1.0 + 3.0 * he)));
-            x[i] = (float) dyn.lp (x[i]);
-        }
-        lp2.processMono (x, n); box.processMono (x, n);
+        p.highPass (&WornCassette::hp);
+        p.filter (&WornCassette::record);
+        p.gain (in * c.G);
+        p.through (&WornCassette::tape, &WornCassette::spec);
+        p.each ([] (WornCassette& s, float x) { return x * s.grain(); });
+        p.filter (&WornCassette::playback); p.filter (&WornCassette::gap); p.filter (&WornCassette::box);
     }
+    static float curve (float x, const FrameCtx& c) noexcept { static const auto s = coating (96000.0); return s.at (in * c.G * x); }
 
-    void processBlockStereo (WornCassette& r, float* x0, float* x1, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        OnePole::processHpStereo (hp, r.hp, x0, x1, n);
-        Svf::processStereo (pre, r.pre, x0, x1, n);
-        const float k = 1.4f * c.G;
-        for (int i = 0; i < n; ++i)
-        {
-            const float u0 = k * x0[i], u1 = k * x1[i];
-            const float e0 = level.tick (std::abs (u0)), e1 = r.level.tick (std::abs (u1));
-            float z0 = 0.65f * u0 + 0.35f * hyst.tick (u0, 0.25f * e0 + 1.0e-6f);
-            float z1 = 0.65f * u1 + 0.35f * r.hyst.tick (u1, 0.25f * e1 + 1.0e-6f);
-            const float r0 = z0 / (0.05f * e0 + 1.0e-6f), r1 = z1 / (0.05f * e1 + 1.0e-6f);
-            x0[i] = z0 * (1.0f - 0.3f / (1.0f + r0 * r0));
-            x1[i] = z1 * (1.0f - 0.3f / (1.0f + r1 * r1));
-        }
-        int i = 0;
-        for (; i + 4 <= n; i += 4) { store4 (x0 + i, sat.apply4 (load4 (x0 + i))); store4 (x1 + i, sat.apply4 (load4 (x1 + i))); }
-        for (; i < n; ++i) { x0[i] = sat (x0[i]); x1[i] = sat (x1[i]); }
-        Svf::processStereo (post, r.post, x0, x1, n);
-        const double pf = piOverFs * fcMax;
-        for (i = 0; i < n; ++i)
-        {
-            const float he0 = hfEnv.tick (std::abs (x0[i])), he1 = r.hfEnv.tick (std::abs (x1[i]));
-            dyn.setG (fastTan (pf / (1.0 + 3.0 * he0)));
-            r.dyn.setG (fastTan (pf / (1.0 + 3.0 * he1)));
-            x0[i] = (float) dyn.lp (x0[i]); x1[i] = (float) r.dyn.lp (x1[i]);
-        }
-        Svf::processStereo (lp2, r.lp2, x0, x1, n);
-        Svf::processStereo (box, r.box, x0, x1, n);
-    }
-
-    static float curve (float x, const FrameCtx& c) noexcept
-    {
-        BiasedAlg s; s.set (0.12f);
-        return s (1.4f * c.G * x);
-    }
+    float grainGain = 0.0f;
 };
 
 //==============================================================================
 // SATURATION
 
-struct GentleGlow
+struct GentleGlow : Chained<GentleGlow>
 {
-    float off = 0.0f, norm = 1.0f;
-    static constexpr float bias = 0.15f;
+    static inline const analog::Curve shape = analog::gentle (0.22f);
+    static constexpr float in = 0.5f;
+    analog::Bend bend;
 
-    void prepare (const Setup&) noexcept { off = rootSat (bias); norm = 1.0f / rootSatSlope (bias); }
-    void reset() noexcept {}
+    void prepare (const Setup&) noexcept { reset(); }
+    void reset() noexcept { bend.reset (shape); }
 
-    float process (float x, const FrameCtx& c) const noexcept { return asymAlg ((rootSat (0.5f * c.G * x + bias) - off) * norm, 0.25f, 0.25f); }
-
-    void processBlockMono (float* x, int n, const FrameCtx& c) const noexcept
+    template <typename P> static void chain (const P& p, const FrameCtx& c) noexcept
     {
-        using namespace st::dsp;
-        const Float4 vk = four (0.5f * c.G), vb = four (bias), vo = four (off), vn = four (norm), vq = four (0.25f);
-        int i = 0;
-        for (; i + 4 <= n; i += 4) store4 (x + i, asymAlg4 ((rootSat4 (vk * load4 (x + i) + vb) - vo) * vn, vq, vq));
-        for (; i < n; ++i) x[i] = process (x[i], c);
+        p.gain (in * c.G);
+        p.bend (&GentleGlow::bend, shape);
     }
-
-    void processBlockStereo (const GentleGlow&, float* x0, float* x1, int n, const FrameCtx& c) const noexcept
-    {
-        processBlockMono (x0, n, c); processBlockMono (x1, n, c);
-    }
-
-    static float curve (float x, const FrameCtx& c) noexcept
-    {
-        return asymAlg ((rootSat (0.5f * c.G * x + bias) - rootSat (bias)) / rootSatSlope (bias), 0.25f, 0.25f);
-    }
+    static float curve (float x, const FrameCtx& c) noexcept { return shape.at (in * c.G * x); }
 };
 
-struct Dense
+struct Dense : Chained<Dense>
 {
+    static inline const analog::Curve first = analog::soft (-0.08f, 0.75f), second = analog::mellowTriode (0.0f, 0.6f), third = analog::pushPull (0.75f);
+    static constexpr float in = 0.85f;
     Svf preLow, postLow;
-    Env rms;
+    analog::Bend one;
+    analog::Stage::Spec spec;
+    analog::Stage two;
+    analog::Power::Spec glueSpec;
+    analog::Power glue;
     OnePole couple, smooth;
 
     void prepare (const Setup& s) noexcept
     {
         preLow.set (SvfT::lowShelf, 300.0, 0.7, 2.5, s.fs);
         postLow.set (SvfT::lowShelf, 300.0, 0.7, -2.5, s.fs);
-        rms.set (15.0, 160.0, s.fs);
+        spec = analog::Stage::Spec::make (s.fs, second, 0.45, 0.3, 10.0, 45.0, 0.5, 30.0);
+        glueSpec = analog::Power::Spec::make (s.fs, third, 1.2, 15.0, 180.0);
         couple.setCutoff (12.0, s.fs);
-        smooth.setCutoff (15000.0, s.fs);
+        smooth.setCutoff (17000.0, s.fs);
         reset();
     }
-
-    void reset() noexcept { preLow.reset(); postLow.reset(); rms.reset(); couple.reset(); smooth.reset(); }
-
-    static float s1 (float u) noexcept { return algSat (1.4f * u) * (1.0f / 1.4f); }
-    static float s2 (float u) noexcept { return asymAlg (1.5f * u, 0.9f, 1.15f) * (1.0f / 1.5f); }
-    static float s3 (float u) noexcept { return fastTanh (1.6f * u) * (1.0f / 1.6f); }
-
-    float process (float x, const FrameCtx& c) noexcept
+    void reset() noexcept
     {
-        float u = 0.7f * c.G * preLow (x);
-        const float g = 1.0f / (1.0f + 0.5f * std::sqrt (rms.value()));   // slow "glue" compression
-        rms.tick (u * u);
-        u *= g;
-        float y = (float) couple.hp (s1 (u));
-        y = (float) smooth.lp (s2 (y));
-        return postLow (s3 (y));
+        preLow.reset(); postLow.reset(); couple.reset(); smooth.reset();
+        one.reset (first); two.reset (spec); glue.reset (glueSpec);
     }
-
-    void processBlockMono (float* x, int n, const FrameCtx& c) noexcept
+    template <typename P> static void chain (const P& p, const FrameCtx& c) noexcept
     {
-        using namespace st::dsp;
-        preLow.processMono (x, n);
-        const float k = 0.7f * c.G;
-        for (int i = 0; i < n; ++i)
-        {
-            const float u = k * x[i];
-            const float g = 1.0f / (1.0f + 0.5f * std::sqrt (rms.value()));
-            rms.tick (u * u);
-            x[i] = u * g;
-        }
-        int i = 0;
-        for (; i + 4 <= n; i += 4) store4 (x + i, algSat4 (four (1.4f) * load4 (x + i)) * four (1.0f / 1.4f));
-        for (; i < n; ++i) x[i] = s1 (x[i]);
-        couple.processHpMono (x, n);
-        for (i = 0; i + 4 <= n; i += 4) store4 (x + i, asymAlg4 (four (1.5f) * load4 (x + i), four (0.9f), four (1.15f)) * four (1.0f / 1.5f));
-        for (; i < n; ++i) x[i] = s2 (x[i]);
-        smooth.processLpMono (x, n);
-        for (i = 0; i + 4 <= n; i += 4) store4 (x + i, fastTanh4 (four (1.6f) * load4 (x + i)) * four (1.0f / 1.6f));
-        for (; i < n; ++i) x[i] = s3 (x[i]);
-        postLow.processMono (x, n);
+        p.filter (&Dense::preLow);
+        p.gain (in * c.G);
+        p.bend (&Dense::one, first);
+        p.highPass (&Dense::couple);
+        p.through (&Dense::two, &Dense::spec);
+        p.lowPass (&Dense::smooth);
+        p.through (&Dense::glue, &Dense::glueSpec);
+        p.filter (&Dense::postLow);
     }
-
-    void processBlockStereo (Dense& r, float* x0, float* x1, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        Svf::processStereo (preLow, r.preLow, x0, x1, n);
-        const float k = 0.7f * c.G;
-        for (int i = 0; i < n; ++i)
-        {
-            const float u0 = k * x0[i], u1 = k * x1[i];
-            const float g0 = 1.0f / (1.0f + 0.5f * std::sqrt (rms.value()));
-            const float g1 = 1.0f / (1.0f + 0.5f * std::sqrt (r.rms.value()));
-            rms.tick (u0 * u0); r.rms.tick (u1 * u1);
-            x0[i] = u0 * g0; x1[i] = u1 * g1;
-        }
-        int i = 0;
-        for (; i + 4 <= n; i += 4)
-        {
-            store4 (x0 + i, algSat4 (four (1.4f) * load4 (x0 + i)) * four (1.0f / 1.4f));
-            store4 (x1 + i, algSat4 (four (1.4f) * load4 (x1 + i)) * four (1.0f / 1.4f));
-        }
-        for (; i < n; ++i) { x0[i] = s1 (x0[i]); x1[i] = s1 (x1[i]); }
-        OnePole::processHpStereo (couple, r.couple, x0, x1, n);
-        for (i = 0; i + 4 <= n; i += 4)
-        {
-            store4 (x0 + i, asymAlg4 (four (1.5f) * load4 (x0 + i), four (0.9f), four (1.15f)) * four (1.0f / 1.5f));
-            store4 (x1 + i, asymAlg4 (four (1.5f) * load4 (x1 + i), four (0.9f), four (1.15f)) * four (1.0f / 1.5f));
-        }
-        for (; i < n; ++i) { x0[i] = s2 (x0[i]); x1[i] = s2 (x1[i]); }
-        OnePole::processLpStereo (smooth, r.smooth, x0, x1, n);
-        for (i = 0; i + 4 <= n; i += 4)
-        {
-            store4 (x0 + i, fastTanh4 (four (1.6f) * load4 (x0 + i)) * four (1.0f / 1.6f));
-            store4 (x1 + i, fastTanh4 (four (1.6f) * load4 (x1 + i)) * four (1.0f / 1.6f));
-        }
-        for (; i < n; ++i) { x0[i] = s3 (x0[i]); x1[i] = s3 (x1[i]); }
-        Svf::processStereo (postLow, r.postLow, x0, x1, n);
-    }
-
-    static float curve (float x, const FrameCtx& c) noexcept { return s3 (s2 (s1 (0.7f * c.G * x))); }
+    static float curve (float x, const FrameCtx& c) noexcept { return third.at (second.at (first.at (in * c.G * x))); }
 };
 
-struct IronTransformer
+struct IronTransformer : Chained<IronTransformer>
 {
-    OnePole split;
-    Env level;
-    Hysteresis hyst;
-    float kcOff = 0.0f;
+    static inline const analog::Curve winding = analog::soft (0.05f, 2.1f);
+    static constexpr float in = 1.0f;
+    analog::Iron::Spec spec;
+    analog::Iron iron;
+    analog::Bend out;
+    Svf ring;                           // the windings' own resonance, far up
 
     void prepare (const Setup& s) noexcept
     {
-        split.setCutoff (100.0, s.fs);
-        level.set (10.0, 200.0, s.fs);
-        hyst.prepare (s.fs);
-        kcOff = kneeClipOff (0.65f, 0.62f, 0.3f);
+        spec = analog::Iron::Spec::make (s.fs, 1.9, 90.0, 0.45, 0.06);
+        ring.set (SvfT::highShelf, 13000.0, 0.8, 0.8, s.fs);
         reset();
     }
+    void reset() noexcept { iron.reset (spec); out.reset (winding); ring.reset(); }
 
-    void reset() noexcept { split.reset(); level.reset(); hyst.reset(); }
-
-    static float core (float flux) noexcept { return kneeClip (flux, 0.65f, 0.62f, 0.3f); }
-    static float out (float y) noexcept { return asymAlg (y, 0.45f, 0.47f); }
-
-    float process (float x, const FrameCtx& c) noexcept
+    template <typename P> static void chain (const P& p, const FrameCtx& c) noexcept
     {
-        const float u = 1.2f * c.G * x;
-        const float lo = (float) split.lp (u);
-        const float hi = u - lo;
-        const float e = level.tick (std::abs (lo));
-        const float flux = 0.8f * lo + 0.2f * hyst.tick (lo, 0.06f * e + 1.0e-6f);
-        return out (kneeClip (flux, 0.65f, 0.62f, 0.3f, kcOff) + hi);
+        p.gain (in * c.G);
+        p.through (&IronTransformer::iron, &IronTransformer::spec);
+        p.bend (&IronTransformer::out, winding);
+        p.filter (&IronTransformer::ring);
     }
-
-    void processBlockMono (float* x, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        const float k = 1.2f * c.G;
-        const Float4 vk = four (k);
-        int i = 0;
-        for (; i + 4 <= n; i += 4) store4 (x + i, vk * load4 (x + i));
-        for (; i < n; ++i) x[i] *= k;
-        float lo[64], hi[64];
-        OnePole::processSplitMono (split, x, lo, hi, n);
-        for (i = 0; i < n; ++i)
-        {
-            const float e = level.tick (std::abs (lo[i]));
-            lo[i] = 0.8f * lo[i] + 0.2f * hyst.tick (lo[i], 0.06f * e + 1.0e-6f);
-        }
-        const Float4 tp = four (0.65f), tn = four (0.62f), k2 = four (0.09f), vo = four (kcOff);
-        const Float4 kp = four (0.45f), kn = four (0.47f);
-        for (i = 0; i + 4 <= n; i += 4)
-            store4 (x + i, asymAlg4 (kneeClip4 (load4 (lo + i), tp, tn, k2, vo) + load4 (hi + i), kp, kn));
-        for (; i < n; ++i) x[i] = out (kneeClip (lo[i], 0.65f, 0.62f, 0.3f, kcOff) + hi[i]);
-    }
-
-    void processBlockStereo (IronTransformer& r, float* x0, float* x1, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        const float k = 1.2f * c.G;
-        const Float4 vk = four (k);
-        int i = 0;
-        for (; i + 4 <= n; i += 4) { store4 (x0 + i, vk * load4 (x0 + i)); store4 (x1 + i, vk * load4 (x1 + i)); }
-        for (; i < n; ++i) { x0[i] *= k; x1[i] *= k; }
-        float lo0[64], lo1[64], hi0[64], hi1[64];
-        OnePole::processSplitStereo (split, r.split, x0, x1, lo0, lo1, hi0, hi1, n);
-        for (i = 0; i < n; ++i)
-        {
-            const float e0 = level.tick (std::abs (lo0[i])), e1 = r.level.tick (std::abs (lo1[i]));
-            lo0[i] = 0.8f * lo0[i] + 0.2f * hyst.tick (lo0[i], 0.06f * e0 + 1.0e-6f);
-            lo1[i] = 0.8f * lo1[i] + 0.2f * r.hyst.tick (lo1[i], 0.06f * e1 + 1.0e-6f);
-        }
-        const Float4 tp = four (0.65f), tn = four (0.62f), k2 = four (0.09f), vo = four (kcOff);
-        const Float4 kp = four (0.45f), kn = four (0.47f);
-        for (i = 0; i + 4 <= n; i += 4)
-        {
-            store4 (x0 + i, asymAlg4 (kneeClip4 (load4 (lo0 + i), tp, tn, k2, vo) + load4 (hi0 + i), kp, kn));
-            store4 (x1 + i, asymAlg4 (kneeClip4 (load4 (lo1 + i), tp, tn, k2, vo) + load4 (hi1 + i), kp, kn));
-        }
-        for (; i < n; ++i)
-        {
-            x0[i] = out (kneeClip (lo0[i], 0.65f, 0.62f, 0.3f, kcOff) + hi0[i]);
-            x1[i] = out (kneeClip (lo1[i], 0.65f, 0.62f, 0.3f, kcOff) + hi1[i]);
-        }
-    }
-
-    static float curve (float x, const FrameCtx& c) noexcept { return out (core (1.2f * c.G * x)); }
-};
-
-struct ConsoleBus
-{
-    OnePole split;
-    BiasedAlg classA;
-    float prev = 0.0f, slewStep = 1.0f, invSlewStep = 1.0f, railsOff = 0.0f;
-
-    void prepare (const Setup& s) noexcept
-    {
-        split.setCutoff (70.0, s.fs);
-        classA.set (0.07f);
-        slewStep = (float) (2.0 * kPi * 20000.0 / s.fs);   // full-scale 20 kHz sine just reaches the slew limit
-        invSlewStep = 1.0f / slewStep;
-        railsOff = kneeClipOff (1.1f, 1.0f, 0.12f);
-        reset();
-    }
-
-    void reset() noexcept { split.reset(); prev = 0.0f; }
-
-    static float rails (float y) noexcept { return kneeClip (y, 1.1f, 1.0f, 0.12f); }
-
-    float process (float x, const FrameCtx& c) noexcept
-    {
-        const float u = 0.9f * c.G * x;
-        const float lo = (float) split.lp (u);
-        const float a = classA (algSat (1.2f * lo) * (1.0f / 1.2f) + (u - lo));
-        prev += slewStep * fastTanh ((a - prev) * invSlewStep);   // soft slew-rate limiting (rate independent)
-        return kneeClip (prev, 1.1f, 1.0f, 0.12f, railsOff);
-    }
-
-    void processBlockMono (float* x, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        const float k = 0.9f * c.G;
-        const Float4 vk = four (k);
-        int i = 0;
-        for (; i + 4 <= n; i += 4) store4 (x + i, vk * load4 (x + i));
-        for (; i < n; ++i) x[i] *= k;
-        float lo[64], hi[64];
-        OnePole::processSplitMono (split, x, lo, hi, n);
-        for (i = 0; i + 4 <= n; i += 4)
-            store4 (x + i, classA.apply4 (algSat4 (four (1.2f) * load4 (lo + i)) * four (1.0f / 1.2f) + load4 (hi + i)));
-        for (; i < n; ++i) x[i] = classA (algSat (1.2f * lo[i]) * (1.0f / 1.2f) + hi[i]);
-        float p = prev;
-        const float st = slewStep, ist = invSlewStep;
-        for (i = 0; i < n; ++i) { p += st * fastTanh ((x[i] - p) * ist); x[i] = p; }
-        prev = p;
-        const Float4 tp = four (1.1f), tn = four (1.0f), k2 = four (0.12f * 0.12f), vo = four (railsOff);
-        for (i = 0; i + 4 <= n; i += 4) store4 (x + i, kneeClip4 (load4 (x + i), tp, tn, k2, vo));
-        for (; i < n; ++i) x[i] = kneeClip (x[i], 1.1f, 1.0f, 0.12f, railsOff);
-    }
-
-    void processBlockStereo (ConsoleBus& r, float* x0, float* x1, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        const float k = 0.9f * c.G;
-        const Float4 vk = four (k);
-        int i = 0;
-        for (; i + 4 <= n; i += 4) { store4 (x0 + i, vk * load4 (x0 + i)); store4 (x1 + i, vk * load4 (x1 + i)); }
-        for (; i < n; ++i) { x0[i] *= k; x1[i] *= k; }
-        float lo0[64], lo1[64], hi0[64], hi1[64];
-        OnePole::processSplitStereo (split, r.split, x0, x1, lo0, lo1, hi0, hi1, n);
-        for (i = 0; i + 4 <= n; i += 4)
-        {
-            store4 (x0 + i, classA.apply4 (algSat4 (four (1.2f) * load4 (lo0 + i)) * four (1.0f / 1.2f) + load4 (hi0 + i)));
-            store4 (x1 + i, classA.apply4 (algSat4 (four (1.2f) * load4 (lo1 + i)) * four (1.0f / 1.2f) + load4 (hi1 + i)));
-        }
-        for (; i < n; ++i)
-        {
-            x0[i] = classA (algSat (1.2f * lo0[i]) * (1.0f / 1.2f) + hi0[i]);
-            x1[i] = classA (algSat (1.2f * lo1[i]) * (1.0f / 1.2f) + hi1[i]);
-        }
-        float p0 = prev, p1 = r.prev;
-        const float st = slewStep, ist = invSlewStep;
-        for (i = 0; i < n; ++i)
-        {
-            p0 += st * fastTanh ((x0[i] - p0) * ist); x0[i] = p0;
-            p1 += st * fastTanh ((x1[i] - p1) * ist); x1[i] = p1;
-        }
-        prev = p0; r.prev = p1;
-        const Float4 tp = four (1.1f), tn = four (1.0f), k2 = four (0.12f * 0.12f), vo = four (railsOff);
-        for (i = 0; i + 4 <= n; i += 4)
-        {
-            store4 (x0 + i, kneeClip4 (load4 (x0 + i), tp, tn, k2, vo));
-            store4 (x1 + i, kneeClip4 (load4 (x1 + i), tp, tn, k2, vo));
-        }
-        for (; i < n; ++i) { x0[i] = kneeClip (x0[i], 1.1f, 1.0f, 0.12f, railsOff); x1[i] = kneeClip (x1[i], 1.1f, 1.0f, 0.12f, railsOff); }
-    }
-
     static float curve (float x, const FrameCtx& c) noexcept
     {
-        BiasedAlg a; a.set (0.07f);
-        return rails (a (0.9f * c.G * x));
+        static const auto s = analog::Iron::Spec::make (96000.0, 1.9, 90.0, 0.45, 0.06);
+        return winding.at (s.core.at (in * c.G * x));
     }
+};
+
+struct ConsoleBus : Chained<ConsoleBus>
+{
+    static inline const analog::Curve classA = analog::silicon (0.0f, 3.4f), rails = analog::pushPull (1.15f);
+    static constexpr float in = 1.05f;
+    analog::Iron::Spec ironSpec;
+    analog::Iron iron;                  // the input transformer
+    analog::Stage::Spec spec;
+    analog::Stage stage;
+    analog::Bend out;
+    float prev = 0.0f, slewStep = 1.0f, invSlewStep = 1.0f;
+
+    void prepare (const Setup& s) noexcept
+    {
+        ironSpec = analog::Iron::Spec::make (s.fs, 0.9, 60.0);
+        spec = analog::Stage::Spec::make (s.fs, classA, 1.2, 0.15, 8.0, 45.0, 0.4, 30.0);
+        slewStep = (float) (2.0 * kPi * 20000.0 / s.fs);   // full-scale 20 kHz sine just reaches the slew limit
+        invSlewStep = 1.0f / slewStep;
+        reset();
+    }
+    void reset() noexcept { iron.reset (ironSpec); stage.reset (spec); out.reset (rails); prev = 0.0f; }
+
+    template <typename P> static void chain (const P& p, const FrameCtx& c) noexcept
+    {
+        p.gain (in * c.G);
+        p.through (&ConsoleBus::iron, &ConsoleBus::ironSpec);
+        p.through (&ConsoleBus::stage, &ConsoleBus::spec);
+        p.each ([] (ConsoleBus& s, float a)
+        {
+            s.prev += s.slewStep * fastTanh ((a - s.prev) * s.invSlewStep);   // soft slew-rate limiting (rate independent)
+            return s.prev;
+        });
+        p.bend (&ConsoleBus::out, rails);
+    }
+    static float curve (float x, const FrameCtx& c) noexcept { return rails.at (classA.at (in * c.G * x)); }
 };
 
 //==============================================================================
 // AMP  (lows below the split bypass the preamp gain chain -> tight low end)
 
-struct CleanCombo
+struct CleanCombo : Chained<CleanCombo>
 {
-    OnePole split, couple;
+    static inline const analog::Curve tube = analog::triode (0.0f, 0.8f), output = analog::pushPull (0.95f), bottom = analog::soft (0.05f, 0.5f);
+    static constexpr float in = 0.8f;
+    OnePole splitter, couple;
     Svf bright, mid, post;
+    analog::Stage::Spec spec;
+    analog::Stage pre;
+    analog::Power::Spec powerSpec;
+    analog::Power power;
+    analog::Bend low;
 
     void prepare (const Setup& s) noexcept
     {
-        split.setCutoff (110.0, s.fs);
+        splitter.setCutoff (110.0, s.fs);
         couple.setCutoff (60.0, s.fs);
         bright.set (SvfT::highShelf, 2500.0, 0.7, 4.0, s.fs);
         mid.set (SvfT::bell, 450.0, 0.8, -3.0, s.fs);
         post.set (SvfT::lowpass, 11000.0, 0.6, 0.0, s.fs);
+        spec = analog::Stage::Spec::make (s.fs, tube, 0.7, 0.35, 7.0, 45.0, 0.5, 20.0);
+        powerSpec = analog::Power::Spec::make (s.fs, output, 0.4, 20.0, 220.0);
         reset();
     }
-
-    void reset() noexcept { split.reset(); couple.reset(); bright.reset(); mid.reset(); post.reset(); }
-
-    static float pre (float h) noexcept { return triode (1.5f * h) * (1.0f / 1.5f); }
-    static float power (float h) noexcept { return pushPull (1.3f * h) * (1.0f / 1.3f); }
-    static float low (float l) noexcept { return 0.5f * algSat (l * 2.0f); }
-
-    float process (float x, const FrameCtx& c) noexcept
+    void reset() noexcept
     {
-        const float u = 0.6f * c.G * x;
-        const float lo = (float) split.lp (u);
-        float h = pre (bright (u - lo));
-        h = power (mid ((float) couple.hp (h)));
-        return post (h) + low (lo);
+        splitter.reset(); couple.reset(); bright.reset(); mid.reset(); post.reset();
+        pre.reset (spec); power.reset (powerSpec); low.reset (bottom);
     }
-
-    void processBlockMono (float* x, int n, const FrameCtx& c) noexcept
+    template <typename P> static void chain (const P& p, const FrameCtx& c) noexcept
     {
-        using namespace st::dsp;
-        const float k = 0.6f * c.G;
-        int i = 0;
-        for (; i + 4 <= n; i += 4) store4 (x + i, four (k) * load4 (x + i));
-        for (; i < n; ++i) x[i] *= k;
-        float lo[64], hi[64];
-        OnePole::processSplitMono (split, x, lo, hi, n);
-        bright.processMono (hi, n);
-        for (i = 0; i + 4 <= n; i += 4) store4 (hi + i, triode4 (four (1.5f) * load4 (hi + i)) * four (1.0f / 1.5f));
-        for (; i < n; ++i) hi[i] = pre (hi[i]);
-        couple.processHpMono (hi, n); mid.processMono (hi, n);
-        for (i = 0; i + 4 <= n; i += 4) store4 (hi + i, pushPull4 (four (1.3f) * load4 (hi + i)) * four (1.0f / 1.3f));
-        for (; i < n; ++i) hi[i] = power (hi[i]);
-        post.processMono (hi, n);
-        for (i = 0; i + 4 <= n; i += 4) store4 (x + i, load4 (hi + i) + four (0.5f) * algSat4 (four (2.0f) * load4 (lo + i)));
-        for (; i < n; ++i) x[i] = hi[i] + low (lo[i]);
+        float lows[2][64];
+        p.gain (in * c.G);
+        p.split (&CleanCombo::splitter, lows);
+        p.filter (&CleanCombo::bright);
+        p.through (&CleanCombo::pre, &CleanCombo::spec);
+        p.highPass (&CleanCombo::couple);
+        p.filter (&CleanCombo::mid);
+        p.through (&CleanCombo::power, &CleanCombo::powerSpec);
+        p.filter (&CleanCombo::post);
+        p.join (lows, 1.0f, &CleanCombo::low, bottom, 1.0f);
     }
-
-    void processBlockStereo (CleanCombo& r, float* x0, float* x1, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        const float k = 0.6f * c.G;
-        int i = 0;
-        for (; i + 4 <= n; i += 4) { store4 (x0 + i, four (k) * load4 (x0 + i)); store4 (x1 + i, four (k) * load4 (x1 + i)); }
-        for (; i < n; ++i) { x0[i] *= k; x1[i] *= k; }
-        float lo0[64], lo1[64], hi0[64], hi1[64];
-        OnePole::processSplitStereo (split, r.split, x0, x1, lo0, lo1, hi0, hi1, n);
-        Svf::processStereo (bright, r.bright, hi0, hi1, n);
-        for (i = 0; i + 4 <= n; i += 4)
-        {
-            store4 (hi0 + i, triode4 (four (1.5f) * load4 (hi0 + i)) * four (1.0f / 1.5f));
-            store4 (hi1 + i, triode4 (four (1.5f) * load4 (hi1 + i)) * four (1.0f / 1.5f));
-        }
-        for (; i < n; ++i) { hi0[i] = pre (hi0[i]); hi1[i] = pre (hi1[i]); }
-        OnePole::processHpStereo (couple, r.couple, hi0, hi1, n);
-        Svf::processStereo (mid, r.mid, hi0, hi1, n);
-        for (i = 0; i + 4 <= n; i += 4)
-        {
-            store4 (hi0 + i, pushPull4 (four (1.3f) * load4 (hi0 + i)) * four (1.0f / 1.3f));
-            store4 (hi1 + i, pushPull4 (four (1.3f) * load4 (hi1 + i)) * four (1.0f / 1.3f));
-        }
-        for (; i < n; ++i) { hi0[i] = power (hi0[i]); hi1[i] = power (hi1[i]); }
-        Svf::processStereo (post, r.post, hi0, hi1, n);
-        for (i = 0; i + 4 <= n; i += 4)
-        {
-            store4 (x0 + i, load4 (hi0 + i) + four (0.5f) * algSat4 (four (2.0f) * load4 (lo0 + i)));
-            store4 (x1 + i, load4 (hi1 + i) + four (0.5f) * algSat4 (four (2.0f) * load4 (lo1 + i)));
-        }
-        for (; i < n; ++i) { x0[i] = hi0[i] + low (lo0[i]); x1[i] = hi1[i] + low (lo1[i]); }
-    }
-
-    static float curve (float x, const FrameCtx& c) noexcept { return power (pre (0.6f * c.G * x)); }
+    static float curve (float x, const FrameCtx& c) noexcept { return output.at (tube.at (in * c.G * x)); }
 };
 
-struct CrunchStack
+struct CrunchStack : Chained<CrunchStack>
 {
-    OnePole split, cpl1, mil1, cpl2, mil2;
+    static inline const analog::Curve first = analog::triode(), second = analog::triode (-0.35f), output = analog::pushPull (0.9f), bottom = analog::soft (0.05f, 0.45f);
+    OnePole splitter, cpl1, mil1, cpl2, mil2;
     Svf preMid, toneMid, toneHi, post;
-    Env sag;
+    analog::Stage::Spec spec1, spec2;
+    analog::Stage stage1, stage2;
+    analog::Power::Spec powerSpec;
+    analog::Power power;
+    analog::Bend low;
 
     void prepare (const Setup& s) noexcept
     {
-        split.setCutoff (160.0, s.fs);
+        splitter.setCutoff (160.0, s.fs);
         cpl1.setCutoff (90.0, s.fs);  mil1.setCutoff (12000.0, s.fs);
         cpl2.setCutoff (45.0, s.fs);  mil2.setCutoff (9000.0, s.fs);
         preMid.set (SvfT::bell, 750.0, 0.9, 5.0, s.fs);
         toneMid.set (SvfT::bell, 480.0, 0.7, -4.0, s.fs);
         toneHi.set (SvfT::highShelf, 2800.0, 0.7, 3.0, s.fs);
         post.set (SvfT::lowpass, 7500.0, 0.7, 0.0, s.fs);
-        sag.set (20.0, 250.0, s.fs);
+        spec1 = analog::Stage::Spec::make (s.fs, first, 0.8, 0.35, 5.0, 40.0, 0.6, 12.0);
+        spec2 = analog::Stage::Spec::make (s.fs, second, 0.9, 0.4, 6.0, 45.0, 0.0, 12.0);
+        powerSpec = analog::Power::Spec::make (s.fs, output, 0.6, 20.0, 250.0);
         reset();
     }
-
     void reset() noexcept
     {
-        split.reset(); cpl1.reset(); mil1.reset(); cpl2.reset(); mil2.reset();
-        preMid.reset(); toneMid.reset(); toneHi.reset(); post.reset(); sag.reset();
+        splitter.reset(); cpl1.reset(); mil1.reset(); cpl2.reset(); mil2.reset();
+        preMid.reset(); toneMid.reset(); toneHi.reset(); post.reset();
+        stage1.reset (spec1); stage2.reset (spec2); power.reset (powerSpec); low.reset (bottom);
     }
-
-    static float low (float l) noexcept { return 0.45f * algSat (l * (2.5f / 0.45f)); }
-
-    float process (float x, const FrameCtx& c) noexcept
+    template <typename P> static void chain (const P& p, const FrameCtx& c) noexcept
     {
-        const float u = c.G * x;
-        const float lo = (float) split.lp (u);
-        float h = triode (2.5f * preMid (u - lo));
-        h = (float) mil1.lp (cpl1.hp (h));
-        h = -triode (-2.2f * h);
-        h = (float) mil2.lp (cpl2.hp (h));
-        h = toneHi (toneMid (h));
-        const float denom = 1.0f + 0.6f * std::sqrt (sag.value());
-        sag.tick (h * h);
-        h = pushPull (1.4f * h * denom) * ((1.0f / 1.4f) / denom);
-        return 0.6f * post (h) + low (lo);
+        float lows[2][64];
+        p.gain (c.G);
+        p.split (&CrunchStack::splitter, lows);
+        p.filter (&CrunchStack::preMid);
+        p.gain (2.5f);
+        p.through (&CrunchStack::stage1, &CrunchStack::spec1);
+        p.highPass (&CrunchStack::cpl1); p.lowPass (&CrunchStack::mil1);
+        p.gain (-2.2f);
+        p.through (&CrunchStack::stage2, &CrunchStack::spec2);
+        p.highPass (&CrunchStack::cpl2); p.lowPass (&CrunchStack::mil2);
+        p.filter (&CrunchStack::toneMid); p.filter (&CrunchStack::toneHi);
+        p.gain (-1.0f);
+        p.through (&CrunchStack::power, &CrunchStack::powerSpec);
+        p.filter (&CrunchStack::post);
+        p.join (lows, 3.2f, &CrunchStack::low, bottom, 0.55f);
     }
-
-    void processBlockMono (float* x, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        const float k = c.G;
-        int i = 0;
-        for (; i + 4 <= n; i += 4) store4 (x + i, four (k) * load4 (x + i));
-        for (; i < n; ++i) x[i] *= k;
-        float lo[64], hi[64];
-        OnePole::processSplitMono (split, x, lo, hi, n);
-        preMid.processMono (hi, n);
-        for (i = 0; i + 4 <= n; i += 4) store4 (hi + i, triode4 (four (2.5f) * load4 (hi + i)));
-        for (; i < n; ++i) hi[i] = triode (2.5f * hi[i]);
-        cpl1.processHpMono (hi, n); mil1.processLpMono (hi, n);
-        for (i = 0; i + 4 <= n; i += 4) store4 (hi + i, -triode4 (four (-2.2f) * load4 (hi + i)));
-        for (; i < n; ++i) hi[i] = -triode (-2.2f * hi[i]);
-        cpl2.processHpMono (hi, n); mil2.processLpMono (hi, n);
-        toneMid.processMono (hi, n); toneHi.processMono (hi, n);
-        for (i = 0; i < n; ++i)
-        {
-            const float h = hi[i];
-            const float denom = 1.0f + 0.6f * std::sqrt (sag.value());
-            sag.tick (h * h);
-            hi[i] = pushPull (1.4f * h * denom) * ((1.0f / 1.4f) / denom);
-        }
-        post.processMono (hi, n);
-        for (i = 0; i + 4 <= n; i += 4) store4 (x + i, four (0.6f) * load4 (hi + i) + four (0.45f) * algSat4 (four (2.5f / 0.45f) * load4 (lo + i)));
-        for (; i < n; ++i) x[i] = 0.6f * hi[i] + low (lo[i]);
-    }
-
-    void processBlockStereo (CrunchStack& r, float* x0, float* x1, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        const float k = c.G;
-        int i = 0;
-        for (; i + 4 <= n; i += 4) { store4 (x0 + i, four (k) * load4 (x0 + i)); store4 (x1 + i, four (k) * load4 (x1 + i)); }
-        for (; i < n; ++i) { x0[i] *= k; x1[i] *= k; }
-        float lo0[64], lo1[64], hi0[64], hi1[64];
-        OnePole::processSplitStereo (split, r.split, x0, x1, lo0, lo1, hi0, hi1, n);
-        Svf::processStereo (preMid, r.preMid, hi0, hi1, n);
-        for (i = 0; i + 4 <= n; i += 4) { store4 (hi0 + i, triode4 (four (2.5f) * load4 (hi0 + i))); store4 (hi1 + i, triode4 (four (2.5f) * load4 (hi1 + i))); }
-        for (; i < n; ++i) { hi0[i] = triode (2.5f * hi0[i]); hi1[i] = triode (2.5f * hi1[i]); }
-        OnePole::processHpStereo (cpl1, r.cpl1, hi0, hi1, n);
-        OnePole::processLpStereo (mil1, r.mil1, hi0, hi1, n);
-        for (i = 0; i + 4 <= n; i += 4) { store4 (hi0 + i, -triode4 (four (-2.2f) * load4 (hi0 + i))); store4 (hi1 + i, -triode4 (four (-2.2f) * load4 (hi1 + i))); }
-        for (; i < n; ++i) { hi0[i] = -triode (-2.2f * hi0[i]); hi1[i] = -triode (-2.2f * hi1[i]); }
-        OnePole::processHpStereo (cpl2, r.cpl2, hi0, hi1, n);
-        OnePole::processLpStereo (mil2, r.mil2, hi0, hi1, n);
-        Svf::processStereo (toneMid, r.toneMid, hi0, hi1, n);
-        Svf::processStereo (toneHi, r.toneHi, hi0, hi1, n);
-        for (i = 0; i < n; ++i)
-        {
-            const float h0 = hi0[i], h1 = hi1[i];
-            const float d0 = 1.0f + 0.6f * std::sqrt (sag.value()), d1 = 1.0f + 0.6f * std::sqrt (r.sag.value());
-            sag.tick (h0 * h0); r.sag.tick (h1 * h1);
-            hi0[i] = pushPull (1.4f * h0 * d0) * ((1.0f / 1.4f) / d0);
-            hi1[i] = pushPull (1.4f * h1 * d1) * ((1.0f / 1.4f) / d1);
-        }
-        Svf::processStereo (post, r.post, hi0, hi1, n);
-        for (i = 0; i + 4 <= n; i += 4)
-        {
-            store4 (x0 + i, four (0.6f) * load4 (hi0 + i) + four (0.45f) * algSat4 (four (2.5f / 0.45f) * load4 (lo0 + i)));
-            store4 (x1 + i, four (0.6f) * load4 (hi1 + i) + four (0.45f) * algSat4 (four (2.5f / 0.45f) * load4 (lo1 + i)));
-        }
-        for (; i < n; ++i) { x0[i] = 0.6f * hi0[i] + low (lo0[i]); x1[i] = 0.6f * hi1[i] + low (lo1[i]); }
-    }
-
     static float curve (float x, const FrameCtx& c) noexcept
     {
-        float h = triode (2.5f * c.G * x);
-        h = -triode (-2.2f * h);
-        return 0.6f * pushPull (1.4f * h) * (1.0f / 1.4f);
+        return 0.55f * output.at (-second.at (-2.2f * first.at (2.5f * c.G * x)));
     }
 };
 
-struct LeadStack
+struct LeadStack : Chained<LeadStack>
 {
-    OnePole split, cpl1, mil1, cpl2, mil2, cpl3, mil3;
+    static inline const analog::Curve first = analog::triode(), second = analog::triode (-0.4f), third = analog::triode (0.1f),
+                                      output = analog::pushPull (0.85f), bottom = analog::soft (0.05f, 0.35f);
+    OnePole splitter, cpl1, mil1, cpl2, mil2, cpl3, mil3;
     Svf preMid, toneMid, presence, post;
-    Env sag;
+    analog::Stage::Spec spec1, spec2, spec3;
+    analog::Stage stage1, stage2, stage3;
+    analog::Power::Spec powerSpec;
+    analog::Power power;
+    analog::Bend low;
 
     void prepare (const Setup& s) noexcept
     {
-        split.setCutoff (180.0, s.fs);
+        splitter.setCutoff (180.0, s.fs);
         cpl1.setCutoff (120.0, s.fs); mil1.setCutoff (11000.0, s.fs);
         cpl2.setCutoff (60.0, s.fs);  mil2.setCutoff (8000.0, s.fs);
         cpl3.setCutoff (40.0, s.fs);  mil3.setCutoff (7000.0, s.fs);
@@ -1213,343 +713,134 @@ struct LeadStack
         toneMid.set (SvfT::bell, 520.0, 0.8, -3.0, s.fs);
         presence.set (SvfT::bell, 1500.0, 0.9, 2.0, s.fs);
         post.set (SvfT::lowpass, 6500.0, 0.7, 0.0, s.fs);
-        sag.set (15.0, 300.0, s.fs);
+        spec1 = analog::Stage::Spec::make (s.fs, first, 0.8, 0.3, 5.0, 40.0, 0.6, 10.0);
+        spec2 = analog::Stage::Spec::make (s.fs, second, 0.9, 0.3, 6.0, 40.0, 0.0, 10.0);
+        spec3 = analog::Stage::Spec::make (s.fs, third, 0.9, 0.3, 8.0, 45.0, 0.4, 15.0);
+        powerSpec = analog::Power::Spec::make (s.fs, output, 0.9, 15.0, 300.0);
         reset();
     }
-
     void reset() noexcept
     {
-        split.reset(); cpl1.reset(); mil1.reset(); cpl2.reset(); mil2.reset(); cpl3.reset(); mil3.reset();
-        preMid.reset(); toneMid.reset(); presence.reset(); post.reset(); sag.reset();
+        splitter.reset(); cpl1.reset(); mil1.reset(); cpl2.reset(); mil2.reset(); cpl3.reset(); mil3.reset();
+        preMid.reset(); toneMid.reset(); presence.reset(); post.reset();
+        stage1.reset (spec1); stage2.reset (spec2); stage3.reset (spec3); power.reset (powerSpec); low.reset (bottom);
     }
-
-    static float low (float l) noexcept { return 0.35f * algSat (l * (4.0f / 0.35f)); }
-
-    float process (float x, const FrameCtx& c) noexcept
+    template <typename P> static void chain (const P& p, const FrameCtx& c) noexcept
     {
-        const float u = c.G * x;
-        const float lo = (float) split.lp (u);
-        float h = triode (3.0f * preMid (u - lo));
-        h = (float) mil1.lp (cpl1.hp (h));
-        h = -triode (-3.2f * h);
-        h = (float) mil2.lp (cpl2.hp (h));
-        h = triode (2.5f * h);
-        h = (float) mil3.lp (cpl3.hp (h));
-        h = toneMid (h);
-        const float denom = 1.0f + std::sqrt (sag.value());
-        sag.tick (h * h);
-        h = pushPull (1.5f * h * denom) * ((1.0f / 1.5f) / denom);
-        return 0.55f * post (presence (h)) + low (lo);
+        float lows[2][64];
+        p.gain (c.G);
+        p.split (&LeadStack::splitter, lows);
+        p.filter (&LeadStack::preMid);
+        p.gain (3.0f);
+        p.through (&LeadStack::stage1, &LeadStack::spec1);
+        p.highPass (&LeadStack::cpl1); p.lowPass (&LeadStack::mil1);
+        p.gain (-3.2f);
+        p.through (&LeadStack::stage2, &LeadStack::spec2);
+        p.highPass (&LeadStack::cpl2); p.lowPass (&LeadStack::mil2);
+        p.gain (-2.5f);
+        p.through (&LeadStack::stage3, &LeadStack::spec3);
+        p.highPass (&LeadStack::cpl3); p.lowPass (&LeadStack::mil3);
+        p.filter (&LeadStack::toneMid);
+        p.through (&LeadStack::power, &LeadStack::powerSpec);
+        p.filter (&LeadStack::presence); p.filter (&LeadStack::post);
+        p.join (lows, 5.5f, &LeadStack::low, bottom, 0.5f);
     }
-
-    void processBlockMono (float* x, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        const float k = c.G;
-        int i = 0;
-        for (; i + 4 <= n; i += 4) store4 (x + i, four (k) * load4 (x + i));
-        for (; i < n; ++i) x[i] *= k;
-        float lo[64], hi[64];
-        OnePole::processSplitMono (split, x, lo, hi, n);
-        preMid.processMono (hi, n);
-        for (i = 0; i + 4 <= n; i += 4) store4 (hi + i, triode4 (four (3.0f) * load4 (hi + i)));
-        for (; i < n; ++i) hi[i] = triode (3.0f * hi[i]);
-        cpl1.processHpMono (hi, n); mil1.processLpMono (hi, n);
-        for (i = 0; i + 4 <= n; i += 4) store4 (hi + i, -triode4 (four (-3.2f) * load4 (hi + i)));
-        for (; i < n; ++i) hi[i] = -triode (-3.2f * hi[i]);
-        cpl2.processHpMono (hi, n); mil2.processLpMono (hi, n);
-        for (i = 0; i + 4 <= n; i += 4) store4 (hi + i, triode4 (four (2.5f) * load4 (hi + i)));
-        for (; i < n; ++i) hi[i] = triode (2.5f * hi[i]);
-        cpl3.processHpMono (hi, n); mil3.processLpMono (hi, n);
-        toneMid.processMono (hi, n);
-        for (i = 0; i < n; ++i)
-        {
-            const float h = hi[i];
-            const float denom = 1.0f + std::sqrt (sag.value());
-            sag.tick (h * h);
-            hi[i] = pushPull (1.5f * h * denom) * ((1.0f / 1.5f) / denom);
-        }
-        presence.processMono (hi, n); post.processMono (hi, n);
-        for (i = 0; i + 4 <= n; i += 4) store4 (x + i, four (0.55f) * load4 (hi + i) + four (0.35f) * algSat4 (four (4.0f / 0.35f) * load4 (lo + i)));
-        for (; i < n; ++i) x[i] = 0.55f * hi[i] + low (lo[i]);
-    }
-
-    void processBlockStereo (LeadStack& r, float* x0, float* x1, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        const float k = c.G;
-        int i = 0;
-        for (; i + 4 <= n; i += 4) { store4 (x0 + i, four (k) * load4 (x0 + i)); store4 (x1 + i, four (k) * load4 (x1 + i)); }
-        for (; i < n; ++i) { x0[i] *= k; x1[i] *= k; }
-        float lo0[64], lo1[64], hi0[64], hi1[64];
-        OnePole::processSplitStereo (split, r.split, x0, x1, lo0, lo1, hi0, hi1, n);
-        Svf::processStereo (preMid, r.preMid, hi0, hi1, n);
-        for (i = 0; i + 4 <= n; i += 4) { store4 (hi0 + i, triode4 (four (3.0f) * load4 (hi0 + i))); store4 (hi1 + i, triode4 (four (3.0f) * load4 (hi1 + i))); }
-        for (; i < n; ++i) { hi0[i] = triode (3.0f * hi0[i]); hi1[i] = triode (3.0f * hi1[i]); }
-        OnePole::processHpStereo (cpl1, r.cpl1, hi0, hi1, n); OnePole::processLpStereo (mil1, r.mil1, hi0, hi1, n);
-        for (i = 0; i + 4 <= n; i += 4) { store4 (hi0 + i, -triode4 (four (-3.2f) * load4 (hi0 + i))); store4 (hi1 + i, -triode4 (four (-3.2f) * load4 (hi1 + i))); }
-        for (; i < n; ++i) { hi0[i] = -triode (-3.2f * hi0[i]); hi1[i] = -triode (-3.2f * hi1[i]); }
-        OnePole::processHpStereo (cpl2, r.cpl2, hi0, hi1, n); OnePole::processLpStereo (mil2, r.mil2, hi0, hi1, n);
-        for (i = 0; i + 4 <= n; i += 4) { store4 (hi0 + i, triode4 (four (2.5f) * load4 (hi0 + i))); store4 (hi1 + i, triode4 (four (2.5f) * load4 (hi1 + i))); }
-        for (; i < n; ++i) { hi0[i] = triode (2.5f * hi0[i]); hi1[i] = triode (2.5f * hi1[i]); }
-        OnePole::processHpStereo (cpl3, r.cpl3, hi0, hi1, n); OnePole::processLpStereo (mil3, r.mil3, hi0, hi1, n);
-        Svf::processStereo (toneMid, r.toneMid, hi0, hi1, n);
-        for (i = 0; i < n; ++i)
-        {
-            const float h0 = hi0[i], h1 = hi1[i];
-            const float d0 = 1.0f + std::sqrt (sag.value()), d1 = 1.0f + std::sqrt (r.sag.value());
-            sag.tick (h0 * h0); r.sag.tick (h1 * h1);
-            hi0[i] = pushPull (1.5f * h0 * d0) * ((1.0f / 1.5f) / d0);
-            hi1[i] = pushPull (1.5f * h1 * d1) * ((1.0f / 1.5f) / d1);
-        }
-        Svf::processStereo (presence, r.presence, hi0, hi1, n);
-        Svf::processStereo (post, r.post, hi0, hi1, n);
-        for (i = 0; i + 4 <= n; i += 4)
-        {
-            store4 (x0 + i, four (0.55f) * load4 (hi0 + i) + four (0.35f) * algSat4 (four (4.0f / 0.35f) * load4 (lo0 + i)));
-            store4 (x1 + i, four (0.55f) * load4 (hi1 + i) + four (0.35f) * algSat4 (four (4.0f / 0.35f) * load4 (lo1 + i)));
-        }
-        for (; i < n; ++i) { x0[i] = 0.55f * hi0[i] + low (lo0[i]); x1[i] = 0.55f * hi1[i] + low (lo1[i]); }
-    }
-
     static float curve (float x, const FrameCtx& c) noexcept
     {
-        float h = triode (3.0f * c.G * x);
-        h = -triode (-3.2f * h);
-        h = triode (2.5f * h);
-        return 0.55f * pushPull (1.5f * h) * (1.0f / 1.5f);
+        return 0.5f * output.at (third.at (-2.5f * second.at (-3.2f * first.at (3.0f * c.G * x))));
     }
 };
 
-struct BassRig
+struct BassRig : Chained<BassRig>
 {
-    OnePole split;
+    static inline const analog::Curve tube = analog::triode (0.0f, 0.65f), grit = analog::diodes (0.55f);
+    OnePole splitter;
     Svf growl, post, scoop;
-    Env comp;
+    analog::Power::Spec compSpec;
+    analog::Power comp;                 // the big bottles: they give way slowly and stay round
+    analog::Stage::Spec spec;
+    analog::Stage bottles;
+    analog::Bend dirt;
 
     void prepare (const Setup& s) noexcept
     {
-        split.setCutoff (250.0, s.fs);
+        splitter.setCutoff (250.0, s.fs);
         growl.set (SvfT::bell, 900.0, 1.0, 3.0, s.fs);
         post.set (SvfT::lowpass, 4200.0, 0.7, 0.0, s.fs);
         scoop.set (SvfT::bell, 450.0, 0.7, -2.5, s.fs);
-        comp.set (10.0, 150.0, s.fs);
+        spec = analog::Stage::Spec::make (s.fs, tube, 0.5, 0.25, 12.0, 45.0, 0.4, 35.0);
+        compSpec = analog::Power::Spec::make (s.fs, analog::pushPull (1.2f), 0.7, 15.0, 180.0);
         reset();
     }
-
-    void reset() noexcept { split.reset(); growl.reset(); post.reset(); scoop.reset(); comp.reset(); }
-
-    static float diode (float v) noexcept
+    void reset() noexcept
     {
-        return v >= 0.0f ? 0.35f * fastAsinh (v * (1.0f / 0.35f)) : 0.55f * fastAsinh (v * (1.0f / 0.55f));
+        splitter.reset(); growl.reset(); post.reset(); scoop.reset();
+        bottles.reset (spec); comp.reset (compSpec); dirt.reset (grit);
     }
-    static st::dsp::Float4 diode4 (st::dsp::Float4 v) noexcept
+    template <typename P> static void chain (const P& p, const FrameCtx& c) noexcept
     {
-        using namespace st::dsp;
-        const Float4 scale = ifLarger (v, four (0.0f), four (0.35f), four (0.55f));
-        const Float4 inv = ifLarger (v, four (0.0f), four (1.0f / 0.35f), four (1.0f / 0.55f));
-        return scale * fastAsinh4 (v * inv);
+        float lows[2][64];
+        p.gain (c.G);
+        p.split (&BassRig::splitter, lows);
+        p.filter (&BassRig::growl);
+        p.gain (5.0f);
+        p.bend (&BassRig::dirt, grit);
+        p.filter (&BassRig::post);
+        for (int ch = 0; ch < P::numChannels; ++ch)
+        {
+            auto& s = *p.s[ch];
+            s.bottles.run (s.spec, lows[ch], p.n);
+            s.comp.run (s.compSpec, lows[ch], p.n);
+            for (int i = 0; i < p.n; ++i) p.x[ch][i] = lows[ch][i] + 0.55f * p.x[ch][i];
+        }
+        p.filter (&BassRig::scoop);
     }
-
-    float process (float x, const FrameCtx& c) noexcept
-    {
-        const float u = c.G * x;
-        const float lo = (float) split.lp (u);
-        const float gc = 1.0f / (1.0f + 0.4f * std::sqrt (comp.value()));
-        comp.tick (lo * lo);
-        const float l = triode (1.4f * lo * gc) * (1.0f / 1.4f);
-        const float h = post (diode (5.0f * growl (u - lo)));
-        return scoop (l + 0.4f * h);
-    }
-
-    void processBlockMono (float* x, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        const float k = c.G;
-        int i = 0;
-        for (; i + 4 <= n; i += 4) store4 (x + i, four (k) * load4 (x + i));
-        for (; i < n; ++i) x[i] *= k;
-        float lo[64], hi[64];
-        OnePole::processSplitMono (split, x, lo, hi, n);
-        for (i = 0; i < n; ++i)
-        {
-            const float l = lo[i];
-            const float gc = 1.0f / (1.0f + 0.4f * std::sqrt (comp.value()));
-            comp.tick (l * l);
-            lo[i] = 1.4f * l * gc;
-        }
-        for (i = 0; i + 4 <= n; i += 4) store4 (lo + i, triode4 (load4 (lo + i)) * four (1.0f / 1.4f));
-        for (; i < n; ++i) lo[i] = triode (lo[i]) * (1.0f / 1.4f);
-        growl.processMono (hi, n);
-        for (i = 0; i + 4 <= n; i += 4) store4 (hi + i, diode4 (four (5.0f) * load4 (hi + i)));
-        for (; i < n; ++i) hi[i] = diode (5.0f * hi[i]);
-        post.processMono (hi, n);
-        for (i = 0; i + 4 <= n; i += 4) store4 (x + i, load4 (lo + i) + four (0.4f) * load4 (hi + i));
-        for (; i < n; ++i) x[i] = lo[i] + 0.4f * hi[i];
-        scoop.processMono (x, n);
-    }
-
-    void processBlockStereo (BassRig& r, float* x0, float* x1, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        const float k = c.G;
-        int i = 0;
-        for (; i + 4 <= n; i += 4) { store4 (x0 + i, four (k) * load4 (x0 + i)); store4 (x1 + i, four (k) * load4 (x1 + i)); }
-        for (; i < n; ++i) { x0[i] *= k; x1[i] *= k; }
-        float lo0[64], lo1[64], hi0[64], hi1[64];
-        OnePole::processSplitStereo (split, r.split, x0, x1, lo0, lo1, hi0, hi1, n);
-        for (i = 0; i < n; ++i)
-        {
-            const float l0 = lo0[i], l1 = lo1[i];
-            const float gc0 = 1.0f / (1.0f + 0.4f * std::sqrt (comp.value())), gc1 = 1.0f / (1.0f + 0.4f * std::sqrt (r.comp.value()));
-            comp.tick (l0 * l0); r.comp.tick (l1 * l1);
-            lo0[i] = 1.4f * l0 * gc0; lo1[i] = 1.4f * l1 * gc1;
-        }
-        for (i = 0; i + 4 <= n; i += 4)
-        {
-            store4 (lo0 + i, triode4 (load4 (lo0 + i)) * four (1.0f / 1.4f));
-            store4 (lo1 + i, triode4 (load4 (lo1 + i)) * four (1.0f / 1.4f));
-        }
-        for (; i < n; ++i) { lo0[i] = triode (lo0[i]) * (1.0f / 1.4f); lo1[i] = triode (lo1[i]) * (1.0f / 1.4f); }
-        Svf::processStereo (growl, r.growl, hi0, hi1, n);
-        for (i = 0; i + 4 <= n; i += 4)
-        {
-            store4 (hi0 + i, diode4 (four (5.0f) * load4 (hi0 + i)));
-            store4 (hi1 + i, diode4 (four (5.0f) * load4 (hi1 + i)));
-        }
-        for (; i < n; ++i) { hi0[i] = diode (5.0f * hi0[i]); hi1[i] = diode (5.0f * hi1[i]); }
-        Svf::processStereo (post, r.post, hi0, hi1, n);
-        for (i = 0; i + 4 <= n; i += 4)
-        {
-            store4 (x0 + i, load4 (lo0 + i) + four (0.4f) * load4 (hi0 + i));
-            store4 (x1 + i, load4 (lo1 + i) + four (0.4f) * load4 (hi1 + i));
-        }
-        for (; i < n; ++i) { x0[i] = lo0[i] + 0.4f * hi0[i]; x1[i] = lo1[i] + 0.4f * hi1[i]; }
-        Svf::processStereo (scoop, r.scoop, x0, x1, n);
-    }
-
     static float curve (float x, const FrameCtx& c) noexcept
     {
         const float u = c.G * x;
-        return triode (1.4f * u) * (1.0f / 1.4f) * 0.5f + 0.4f * 0.5f * diode (5.0f * u);
+        return 0.5f * tube.at (u) + 0.28f * grit.at (5.0f * u);
     }
 };
 
-struct FuzzPedal
+struct FuzzPedal : Chained<FuzzPedal>
 {
-    OnePole split, couple;
+    static inline const analog::Curve q1 = analog::germanium (0.0f, 0.9f), q2 = analog::silicon (0.0f, 1.2f), bottom = analog::soft (0.05f, 0.3f);
+    OnePole splitter, couple;
     Svf post, tone;
-    Env env;
-    float q1Off = 0.0f, q2Off = 0.0f;
+    analog::Stage::Spec spec1, spec2;
+    analog::Stage stage1, stage2;
+    analog::Bend low;
 
     void prepare (const Setup& s) noexcept
     {
-        split.setCutoff (100.0, s.fs);
+        splitter.setCutoff (100.0, s.fs);
         couple.setCutoff (40.0, s.fs);
         post.set (SvfT::lowpass, 5500.0, 0.7, 0.0, s.fs);
         tone.set (SvfT::highShelf, 2500.0, 0.7, -3.0, s.fs);
-        env.set (2.0, 120.0, s.fs);
-        q1Off = kneeClipOff (0.8f, 5.0f, 0.05f);
-        q2Off = kneeClipOff (0.7f, 0.75f, 0.03f);
+        // a small cap into a starved base: loud notes shut the first transistor, and it opens again as they let go
+        spec1 = analog::Stage::Spec::make (s.fs, q1, 0.5, 0.3, 6.0, 45.0);
+        spec2 = analog::Stage::Spec::make (s.fs, q2, 0.8, 0.2, 4.0, 40.0);
         reset();
     }
-
-    void reset() noexcept { split.reset(); couple.reset(); post.reset(); tone.reset(); env.reset(); }
-
-    static float q1 (float v) noexcept { return kneeClip (bjt (v), 0.8f, 5.0f, 0.05f); }
-    static float q2 (float a) noexcept { return kneeClip (3.0f * a, 0.7f, 0.75f, 0.03f); }
-    static float low (float l) noexcept { return 0.3f * algSat (l * (2.0f / 0.3f)); }
-
-    float process (float x, const FrameCtx& c) noexcept
+    void reset() noexcept
     {
-        const float u = c.G * x;
-        const float lo = (float) split.lp (u);
-        const float hi = u - lo;
-        const float e = env.value();
-        const float bias = 0.015f / (e + 0.1f);
-        env.tick (std::abs (hi));
-        const float a = (float) couple.hp (kneeClip (bjt (10.0f * hi + bias), 0.8f, 5.0f, 0.05f, q1Off) - kneeClip (bjt (bias), 0.8f, 5.0f, 0.05f, q1Off));
-        return 0.7f * tone (post (kneeClip (3.0f * a, 0.7f, 0.75f, 0.03f, q2Off))) + low (lo);
+        splitter.reset(); couple.reset(); post.reset(); tone.reset();
+        stage1.reset (spec1); stage2.reset (spec2); low.reset (bottom);
     }
-
-    void processBlockMono (float* x, int n, const FrameCtx& c) noexcept
+    template <typename P> static void chain (const P& p, const FrameCtx& c) noexcept
     {
-        using namespace st::dsp;
-        const float k = c.G;
-        int i = 0;
-        for (; i + 4 <= n; i += 4) store4 (x + i, four (k) * load4 (x + i));
-        for (; i < n; ++i) x[i] *= k;
-        float lo[64], hi[64], bArr[64];
-        OnePole::processSplitMono (split, x, lo, hi, n);
-        for (i = 0; i < n; ++i)
-        {
-            const float e = env.value();
-            bArr[i] = 0.015f / (e + 0.1f);
-            env.tick (std::abs (hi[i]));
-        }
-        const Float4 tp1 = four (0.8f), tn1 = four (5.0f), k12 = four (0.05f * 0.05f), vo1 = four (q1Off);
-        for (i = 0; i + 4 <= n; i += 4)
-        {
-            const Float4 bv = load4 (bArr + i);
-            store4 (hi + i, kneeClip4 (bjt4 (four (10.0f) * load4 (hi + i) + bv), tp1, tn1, k12, vo1)
-                          - kneeClip4 (bjt4 (bv), tp1, tn1, k12, vo1));
-        }
-        for (; i < n; ++i)
-            hi[i] = kneeClip (bjt (10.0f * hi[i] + bArr[i]), 0.8f, 5.0f, 0.05f, q1Off) - kneeClip (bjt (bArr[i]), 0.8f, 5.0f, 0.05f, q1Off);
-        couple.processHpMono (hi, n);
-        const Float4 tp2 = four (0.7f), tn2 = four (0.75f), k22 = four (0.03f * 0.03f), vo2 = four (q2Off);
-        for (i = 0; i + 4 <= n; i += 4) store4 (hi + i, kneeClip4 (four (3.0f) * load4 (hi + i), tp2, tn2, k22, vo2));
-        for (; i < n; ++i) hi[i] = kneeClip (3.0f * hi[i], 0.7f, 0.75f, 0.03f, q2Off);
-        post.processMono (hi, n); tone.processMono (hi, n);
-        for (i = 0; i + 4 <= n; i += 4) store4 (x + i, four (0.7f) * load4 (hi + i) + four (0.3f) * algSat4 (four (2.0f / 0.3f) * load4 (lo + i)));
-        for (; i < n; ++i) x[i] = 0.7f * hi[i] + low (lo[i]);
+        float lows[2][64];
+        p.gain (c.G);
+        p.split (&FuzzPedal::splitter, lows);
+        p.gain (9.0f);
+        p.through (&FuzzPedal::stage1, &FuzzPedal::spec1);
+        p.highPass (&FuzzPedal::couple);
+        p.gain (5.0f);
+        p.through (&FuzzPedal::stage2, &FuzzPedal::spec2);
+        p.filter (&FuzzPedal::post); p.filter (&FuzzPedal::tone);
+        p.join (lows, 2.0f, &FuzzPedal::low, bottom, 0.7f);
     }
-
-    void processBlockStereo (FuzzPedal& r, float* x0, float* x1, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        const float k = c.G;
-        int i = 0;
-        for (; i + 4 <= n; i += 4) { store4 (x0 + i, four (k) * load4 (x0 + i)); store4 (x1 + i, four (k) * load4 (x1 + i)); }
-        for (; i < n; ++i) { x0[i] *= k; x1[i] *= k; }
-        float lo0[64], lo1[64], hi0[64], hi1[64], b0[64], b1[64];
-        OnePole::processSplitStereo (split, r.split, x0, x1, lo0, lo1, hi0, hi1, n);
-        for (i = 0; i < n; ++i)
-        {
-            b0[i] = 0.015f / (env.value() + 0.1f); env.tick (std::abs (hi0[i]));
-            b1[i] = 0.015f / (r.env.value() + 0.1f); r.env.tick (std::abs (hi1[i]));
-        }
-        const Float4 tp1 = four (0.8f), tn1 = four (5.0f), k12 = four (0.05f * 0.05f), vo1 = four (q1Off);
-        for (i = 0; i + 4 <= n; i += 4)
-        {
-            const Float4 bv0 = load4 (b0 + i), bv1 = load4 (b1 + i);
-            store4 (hi0 + i, kneeClip4 (bjt4 (four (10.0f) * load4 (hi0 + i) + bv0), tp1, tn1, k12, vo1) - kneeClip4 (bjt4 (bv0), tp1, tn1, k12, vo1));
-            store4 (hi1 + i, kneeClip4 (bjt4 (four (10.0f) * load4 (hi1 + i) + bv1), tp1, tn1, k12, vo1) - kneeClip4 (bjt4 (bv1), tp1, tn1, k12, vo1));
-        }
-        for (; i < n; ++i)
-        {
-            hi0[i] = kneeClip (bjt (10.0f * hi0[i] + b0[i]), 0.8f, 5.0f, 0.05f, q1Off) - kneeClip (bjt (b0[i]), 0.8f, 5.0f, 0.05f, q1Off);
-            hi1[i] = kneeClip (bjt (10.0f * hi1[i] + b1[i]), 0.8f, 5.0f, 0.05f, q1Off) - kneeClip (bjt (b1[i]), 0.8f, 5.0f, 0.05f, q1Off);
-        }
-        OnePole::processHpStereo (couple, r.couple, hi0, hi1, n);
-        const Float4 tp2 = four (0.7f), tn2 = four (0.75f), k22 = four (0.03f * 0.03f), vo2 = four (q2Off);
-        for (i = 0; i + 4 <= n; i += 4)
-        {
-            store4 (hi0 + i, kneeClip4 (four (3.0f) * load4 (hi0 + i), tp2, tn2, k22, vo2));
-            store4 (hi1 + i, kneeClip4 (four (3.0f) * load4 (hi1 + i), tp2, tn2, k22, vo2));
-        }
-        for (; i < n; ++i) { hi0[i] = kneeClip (3.0f * hi0[i], 0.7f, 0.75f, 0.03f, q2Off); hi1[i] = kneeClip (3.0f * hi1[i], 0.7f, 0.75f, 0.03f, q2Off); }
-        Svf::processStereo (post, r.post, hi0, hi1, n);
-        Svf::processStereo (tone, r.tone, hi0, hi1, n);
-        for (i = 0; i + 4 <= n; i += 4)
-        {
-            store4 (x0 + i, four (0.7f) * load4 (hi0 + i) + four (0.3f) * algSat4 (four (2.0f / 0.3f) * load4 (lo0 + i)));
-            store4 (x1 + i, four (0.7f) * load4 (hi1 + i) + four (0.3f) * algSat4 (four (2.0f / 0.3f) * load4 (lo1 + i)));
-        }
-        for (; i < n; ++i) { x0[i] = 0.7f * hi0[i] + low (lo0[i]); x1[i] = 0.7f * hi1[i] + low (lo1[i]); }
-    }
-
-    static float curve (float x, const FrameCtx& c) noexcept { return 0.7f * q2 (q1 (10.0f * c.G * x)); }
+    static float curve (float x, const FrameCtx& c) noexcept { return 0.7f * q2.at (5.0f * q1.at (9.0f * c.G * x)); }
 };
 
 //==============================================================================
@@ -1595,115 +886,53 @@ struct HardClip
     }
 };
 
-struct DiodePair
+struct DiodePair : Chained<DiodePair>
 {
+    static inline const analog::Curve pair = analog::diodes (0.6f);
+    analog::Bend bend;
     OnePole rc;
 
     void prepare (const Setup& s) noexcept { rc.setCutoff (18000.0, s.fs); reset(); }
-    void reset() noexcept { rc.reset(); }
+    void reset() noexcept { bend.reset (pair); rc.reset(); }
 
-    static float curve (float x, const FrameCtx& c) noexcept
+    template <typename P> static void chain (const P& p, const FrameCtx& c) noexcept
     {
-        const float u = c.G * x;
-        return u >= 0.0f ? 0.22f * fastAsinh (u * (1.0f / 0.22f)) : 0.4f * fastAsinh (u * (1.0f / 0.4f));
+        p.gain (c.G);
+        p.bend (&DiodePair::bend, pair);
+        p.lowPass (&DiodePair::rc);
     }
-    static st::dsp::Float4 curve4 (st::dsp::Float4 x, float G) noexcept
-    {
-        using namespace st::dsp;
-        const Float4 u = four (G) * x;
-        const Float4 sc = ifLarger (u, four (0.0f), four (0.22f), four (0.4f));
-        const Float4 iv = ifLarger (u, four (0.0f), four (1.0f / 0.22f), four (1.0f / 0.4f));
-        return sc * fastAsinh4 (u * iv);
-    }
-
-    float process (float x, const FrameCtx& c) noexcept { return (float) rc.lp (curve (x, c)); }
-
-    void processBlockMono (float* x, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        int i = 0;
-        for (; i + 4 <= n; i += 4) store4 (x + i, curve4 (load4 (x + i), c.G));
-        for (; i < n; ++i) x[i] = curve (x[i], c);
-        rc.processLpMono (x, n);
-    }
-    void processBlockStereo (DiodePair& r, float* x0, float* x1, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        int i = 0;
-        for (; i + 4 <= n; i += 4) { store4 (x0 + i, curve4 (load4 (x0 + i), c.G)); store4 (x1 + i, curve4 (load4 (x1 + i), c.G)); }
-        for (; i < n; ++i) { x0[i] = curve (x0[i], c); x1[i] = curve (x1[i], c); }
-        OnePole::processLpStereo (rc, r.rc, x0, x1, n);
-    }
+    static float curve (float x, const FrameCtx& c) noexcept { return pair.at (c.G * x); }
 };
 
-struct Silicon
+struct Silicon : Chained<Silicon>
 {
+    static inline const analog::Curve q1 = analog::silicon (0.0f, 1.5f), q2 = analog::silicon (0.0f, 1.6f);
+    static constexpr float in = 1.1f;
     OnePole couple, bw;
-    float o1 = 0.0f, o2 = 0.0f;
+    analog::Stage::Spec spec1, spec2;
+    analog::Stage stage1, stage2;
 
     void prepare (const Setup& s) noexcept
     {
-        couple.setCutoff (20.0, s.fs); bw.setCutoff (20000.0, s.fs);
-        o1 = kneeClipOff (0.85f, 4.0f, 0.08f);
-        o2 = kneeClipOff (0.9f, 4.0f, 0.1f);
+        couple.setCutoff (20.0, s.fs);
+        bw.setCutoff (20000.0, s.fs);
+        spec1 = analog::Stage::Spec::make (s.fs, q1, 0.9, 0.15, 2.0, 40.0, 0.3, 15.0);
+        spec2 = analog::Stage::Spec::make (s.fs, q2, 0.9, 0.15, 2.0, 40.0, 0.3, 15.0);
         reset();
     }
-    void reset() noexcept { couple.reset(); bw.reset(); }
+    void reset() noexcept { couple.reset(); bw.reset(); stage1.reset (spec1); stage2.reset (spec2); }
 
-    static float st1 (float v) noexcept { return kneeClip (bjt (v), 0.85f, 4.0f, 0.08f); }
-    static float st2 (float a) noexcept { return -kneeClip (bjt (-1.1f * a), 0.9f, 4.0f, 0.1f) * (1.0f / 1.1f); }
-
-    float process (float x, const FrameCtx& c) noexcept
+    template <typename P> static void chain (const P& p, const FrameCtx& c) noexcept
     {
-        const float a = (float) couple.hp (kneeClip (bjt (1.2f * c.G * x), 0.85f, 4.0f, 0.08f, o1));
-        return (float) bw.lp (-kneeClip (bjt (-1.1f * a), 0.9f, 4.0f, 0.1f, o2) * (1.0f / 1.1f));
+        p.gain (in * c.G);
+        p.through (&Silicon::stage1, &Silicon::spec1);
+        p.highPass (&Silicon::couple);
+        p.gain (-1.1f);
+        p.through (&Silicon::stage2, &Silicon::spec2);
+        p.gain (-1.0f);
+        p.lowPass (&Silicon::bw);
     }
-
-    void processBlockMono (float* x, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        const Float4 vk = four (1.2f * c.G), tp1 = four (0.85f), tn = four (4.0f), k1 = four (0.08f * 0.08f), vo1 = four (o1);
-        int i = 0;
-        for (; i + 4 <= n; i += 4) store4 (x + i, kneeClip4 (bjt4 (vk * load4 (x + i)), tp1, tn, k1, vo1));
-        for (; i < n; ++i) x[i] = kneeClip (bjt (1.2f * c.G * x[i]), 0.85f, 4.0f, 0.08f, o1);
-        couple.processHpMono (x, n);
-        const Float4 tp2 = four (0.9f), k2 = four (0.1f * 0.1f), vo2 = four (o2);
-        for (i = 0; i + 4 <= n; i += 4) store4 (x + i, -kneeClip4 (bjt4 (four (-1.1f) * load4 (x + i)), tp2, tn, k2, vo2) * four (1.0f / 1.1f));
-        for (; i < n; ++i) x[i] = -kneeClip (bjt (-1.1f * x[i]), 0.9f, 4.0f, 0.1f, o2) * (1.0f / 1.1f);
-        bw.processLpMono (x, n);
-    }
-
-    void processBlockStereo (Silicon& r, float* x0, float* x1, int n, const FrameCtx& c) noexcept
-    {
-        using namespace st::dsp;
-        const Float4 vk = four (1.2f * c.G), tp1 = four (0.85f), tn = four (4.0f), k1 = four (0.08f * 0.08f), vo1 = four (o1);
-        int i = 0;
-        for (; i + 4 <= n; i += 4)
-        {
-            store4 (x0 + i, kneeClip4 (bjt4 (vk * load4 (x0 + i)), tp1, tn, k1, vo1));
-            store4 (x1 + i, kneeClip4 (bjt4 (vk * load4 (x1 + i)), tp1, tn, k1, vo1));
-        }
-        for (; i < n; ++i)
-        {
-            x0[i] = kneeClip (bjt (1.2f * c.G * x0[i]), 0.85f, 4.0f, 0.08f, o1);
-            x1[i] = kneeClip (bjt (1.2f * c.G * x1[i]), 0.85f, 4.0f, 0.08f, o1);
-        }
-        OnePole::processHpStereo (couple, r.couple, x0, x1, n);
-        const Float4 tp2 = four (0.9f), k2 = four (0.1f * 0.1f), vo2 = four (o2);
-        for (i = 0; i + 4 <= n; i += 4)
-        {
-            store4 (x0 + i, -kneeClip4 (bjt4 (four (-1.1f) * load4 (x0 + i)), tp2, tn, k2, vo2) * four (1.0f / 1.1f));
-            store4 (x1 + i, -kneeClip4 (bjt4 (four (-1.1f) * load4 (x1 + i)), tp2, tn, k2, vo2) * four (1.0f / 1.1f));
-        }
-        for (; i < n; ++i)
-        {
-            x0[i] = -kneeClip (bjt (-1.1f * x0[i]), 0.9f, 4.0f, 0.1f, o2) * (1.0f / 1.1f);
-            x1[i] = -kneeClip (bjt (-1.1f * x1[i]), 0.9f, 4.0f, 0.1f, o2) * (1.0f / 1.1f);
-        }
-        OnePole::processLpStereo (bw, r.bw, x0, x1, n);
-    }
-
-    static float curve (float x, const FrameCtx& c) noexcept { return st2 (st1 (1.2f * c.G * x)); }
+    static float curve (float x, const FrameCtx& c) noexcept { return -q2.at (-1.1f * q1.at (in * c.G * x)); }
 };
 
 //==============================================================================

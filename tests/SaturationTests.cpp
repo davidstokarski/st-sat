@@ -5,6 +5,7 @@
 //   StSatDspTests --render <dir>    write 24-bit WAVs of every style at several drives
 //   StSatDspTests --harmonics       H1..H7 of a 1 kHz sine per style and drive
 //   StSatDspTests --spectrum        octave-band tonal balance vs input (pink noise) per style
+//   StSatDspTests --analog          what separates a circuit from a curve: aliasing, clean-up at low level, movement
 //   StSatDspTests --bench           CPU cost per style relative to a plain tanh()
 
 #include "dsp/Saturation.h"
@@ -657,6 +658,98 @@ int runSpectrum()
 }
 
 //==============================================================================
+// --analog : what separates a circuit from a curve on paper
+
+/** Harmonic levels (dB relative to the fundamental) of `hz` in x[from, from + len): len holds whole periods. */
+std::array<double, 8> harmonicsOf (const Buffer& x, size_t from, size_t len, double hz, double fs)
+{
+    std::array<double, 8> h {};
+    for (int k = 1; k <= 7; ++k)
+    {
+        if (hz * k > 0.49 * fs) break;
+        double re = 0.0, im = 0.0;
+        const double w = juce::MathConstants<double>::twoPi * hz * k / fs;
+        for (size_t i = 0; i < len; ++i) { re += x[from + i] * std::cos (w * (double) i); im += x[from + i] * std::sin (w * (double) i); }
+        h[(size_t) k] = 2.0 * std::sqrt (re * re + im * im) / (double) len;
+    }
+    return h;
+}
+
+/** What is not a harmonic of `bin` (a whole number of periods in 2^order samples), up to 20 kHz, dB relative to all of the sound. */
+double foldedDb (const Buffer& x, size_t from, int order, int bin, double fs)
+{
+    const size_t size = (size_t) 1 << order;
+    juce::dsp::FFT fft (order);
+    Buffer f (2 * size, 0.0f);
+    for (size_t i = 0; i < size; ++i)
+        f[i] = x[from + i] * (float) (0.5 - 0.5 * std::cos (juce::MathConstants<double>::twoPi * (double) i / (double) size));
+    fft.performFrequencyOnlyForwardTransform (f.data());
+    double all = 0.0, folded = 0.0;
+    for (int k = 20; k < (int) (20000.0 / fs * (double) size); ++k)
+    {
+        const double p = (double) f[(size_t) k] * f[(size_t) k];
+        const int off = k % bin, away = juce::jmin (off, bin - off);
+        all += p;
+        if (away > 3) folded += p;
+    }
+    return 10.0 * std::log10 (juce::jmax (folded, 1.0e-20) / juce::jmax (all, 1.0e-20));
+}
+
+double foldedDbOf (int style, double baseFs, int factor, float drive)
+{
+    constexpr int order = 14;
+    const int bin = (int) std::round (4980.0 / baseFs * (1 << order)) | 1;
+    const auto in = sine (baseFs, (size_t) 3 << order, bin * baseFs / (1 << order), 0.25);
+    return foldedDb (runRoundTrip (style, baseFs, factor, drive, true, false, in), (size_t) 2 << order, order, bin, baseFs);
+}
+
+int runAnalog()
+{
+    std::printf ("alias: not harmonic, 5 kHz sine -12 dBFS, dB below the sound (48k 2x, drive 12 / 24 / 36; 44.1k 1x, drive 12)\n"
+                 "THD %%: 220 Hz sine at -12 / -24 / -36 / -48 dBFS peak, drive 12: a circuit cleans up as the sound falls\n"
+                 "loud / quiet: 220 Hz, 20 dB up and down again, drive 24: H2 and level right after each step against settled (dB)\n"
+                 "squash: how much more a loud 10 kHz loses than a loud 1 kHz, -12 dBFS, drive 12 (dB)\n"
+                 "low: THD %% of 50 Hz against 1 kHz, -12 dBFS, drive 12\n\n"
+                 "%-18s | %6s %6s %6s %6s | %7s %7s %7s %7s | %6s %6s | %6s %6s | %6s | %6s %6s\n",
+                 "style", "x2 12", "24", "36", "x1 12", "-12", "-24", "-36", "-48", "loudH2", "level", "quieH2", "level", "squash", "50", "1k");
+    auto thd = [] (const std::array<double, 8>& h) { double t = 0.0; for (size_t k = 2; k < 8; ++k) t += h[k] * h[k]; return 100.0 * std::sqrt (t) / juce::jmax (h[1], 1.0e-9); };
+    for (int s = 0; s < getNumStyles(); ++s)
+    {
+        std::printf ("%-18s |", nm (s));
+        for (float d : { 12.0f, 24.0f, 36.0f }) std::printf (" %6.0f", foldedDbOf (s, 48000.0, 2, d));
+        std::printf (" %6.0f |", foldedDbOf (s, 44100.0, 1, 12.0f));
+
+        RunOpts o; o.driveDb = 12.0f;
+        const size_t second = (size_t) o.fs;
+        for (double db : { -12.0, -24.0, -36.0, -48.0 })
+            std::printf (" %7.3f", thd (harmonicsOf (runDirect (s, o, sine (o.fs, second, 220.0, std::pow (10.0, db / 20.0))), second / 2, second / 2, 220.0, o.fs)));
+
+        // half a second quiet, a loud second, half a second quiet again
+        o.driveDb = 24.0f;
+        auto step = sine (o.fs, 2 * second, 220.0, std::pow (10.0, -8.0 / 20.0));
+        for (size_t i = 0; i < step.size(); ++i) if (i < second / 2 || i >= second * 3 / 2) step[i] *= 0.1f;
+        const auto y = runDirect (s, o, step);
+        auto at = [&] (double seconds) { return harmonicsOf (y, (size_t) (seconds * o.fs), (size_t) std::llround (o.fs / 220.0 * 3.0), 220.0, o.fs); };
+        auto moved = [&] (double early, double late)
+        {
+            const auto e = at (early), l = at (late);
+            std::printf (" %+6.1f %+6.1f", toDb (e[2] / e[1]) - toDb (l[2] / l[1]), toDb (e[1] / l[1]));
+        };
+        std::printf (" |");
+        moved (0.503, 1.45);
+        std::printf (" |");
+        moved (1.505, 1.95);
+        auto gainAt = [&] (double hz, double level) { return toDb (harmonicsOf (runDirect (s, o, sine (o.fs, second, hz, level)), second / 2, second / 2, hz, o.fs)[1] / level); };
+        o.driveDb = 12.0f;
+        std::printf (" | %+6.1f |", gainAt (10000.0, 0.25) - gainAt (10000.0, 0.01) - gainAt (1000.0, 0.25) + gainAt (1000.0, 0.01));
+        for (double hz : { 50.0, 1000.0 })
+            std::printf (" %6.2f", thd (harmonicsOf (runDirect (s, o, sine (o.fs, 2 * second, hz, 0.25)), second, second, hz, o.fs)));
+        std::printf ("\n");
+    }
+    return 0;
+}
+
+//==============================================================================
 // --bench
 
 int runBench()
@@ -686,19 +779,37 @@ int runBench()
     }
     std::printf ("CPU per stereo frame @96 kHz, drive 12 dB (best of %d). baseline std::tanh: %.1f ns\n", reps, baseNs);
 
+    std::printf ("  %-21s %9s %9s\n", "", "blocks", "by frame");
     for (int s = 0; s < getNumStyles(); ++s)
     {
         Saturator sat;
         RunOpts o; o.fs = fs; o.driveDb = 12.0f; o.autoGain = true;
         configure (sat, s, o, 2);
-        double best = 1e30;
+        double best = 1e30, bestBlock = 1e30;
         for (int r = 0; r < reps; ++r)
         {
             const auto t0 = std::chrono::steady_clock::now();
             for (auto v : in) { float fr[2] = { v, v * 0.97f }; sat.processFrame (fr, 2); }
             best = juce::jmin (best, std::chrono::duration<double, std::nano> (std::chrono::steady_clock::now() - t0).count() / (double) in.size());
+
+            // as the engine does it: blocks, with an idle feedback path around the style
+            const st::dsp::FastNoDenormals noDenormals;
+            Buffer l (in), rr (in);
+            st::dsp::Svf filter;
+            filter.prepare (fs, 2);
+            float state[2] {};
+            Saturator::Loop loop;
+            loop.filter = &filter;
+            loop.state = state;
+            const auto t1 = std::chrono::steady_clock::now();
+            for (size_t at = 0; at + 512 <= in.size(); at += 512)
+            {
+                float* ch[] = { l.data() + at, rr.data() + at };
+                sat.process (ch, 2, 512, loop);
+            }
+            bestBlock = juce::jmin (bestBlock, std::chrono::duration<double, std::nano> (std::chrono::steady_clock::now() - t1).count() / (double) in.size());
         }
-        std::printf ("  %2d %-18s %6.1f ns  x%.1f\n", s, nm (s), best, best / baseNs);
+        std::printf ("  %2d %-18s %6.1f ns %6.1f ns  x%.1f\n", s, nm (s), bestBlock, best, bestBlock / baseNs);
     }
     return 0;
 }
@@ -760,8 +871,9 @@ int main (int argc, char** argv)
     if (mode == "--render")    return runRender (arg.isNotEmpty() ? arg : juce::File::getCurrentWorkingDirectory().getChildFile ("stsat-renders").getFullPathName());
     if (mode == "--harmonics") return runHarmonics();
     if (mode == "--spectrum")  return runSpectrum();
+    if (mode == "--analog")    return runAnalog();
     if (mode == "--bench")     return runBench();
 
-    std::printf ("usage: %s [--test | --calibrate [file|--write] | --render <dir> | --harmonics | --spectrum | --bench]\n", argv[0]);
+    std::printf ("usage: %s [--test | --calibrate [file|--write] | --render <dir> | --harmonics | --spectrum | --analog | --bench]\n", argv[0]);
     return 2;
 }

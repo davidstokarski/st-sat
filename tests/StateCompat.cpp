@@ -33,9 +33,10 @@ constexpr double kValueTolerance = sameArithmetic ? 6.0e-10 : 1.0e-6;
 constexpr double kReloadTolerance = sameArithmetic ? 2.0e-7 : 1.0e-6;
 // Plain values after another trip through the normalised float (24 bits), relative to the value (or to the range, around 0).
 constexpr double kPlainTolerance = 2.0e-6;
-// Sound: RMS of the difference relative to the RMS of the reference, over the last two blocks.
-// This engine built for arm64 without fused multiply-add (as on other CPUs) is -81 dB (the dense states) to -129 dB off.
-// The engine has become faster since the references were made and rounds differently, so this counts on every CPU.
+// Sound: the Tube, Tape, Saturation, Amp and transistor / diode styles were rebuilt after 0.2.1 and are meant to sound
+// different, so the references can no longer be nulled against. What a released session still keeps is its loudness (over the
+// last two blocks, dB; the new tubes have up to 3 dB more headroom when driven without auto gain), and both released versions have to come back as the very same sound (RMS of the difference, dB).
+constexpr double kLoudnessToleranceDb = 3.0;
 constexpr double kSoundToleranceDb = -70.0;
 
 const char* const versions[] = { "0.1.0", "0.1.1" };
@@ -745,12 +746,15 @@ Rendered render (const Released::Render& spec, const juce::MemoryBlock& state, b
 /** The same samples come out as from the released binary: every block on the same CPU type, else the end of it closely. */
 void testSound (const Released& rel)
 {
-    std::cout << "  sound (with a tolerance)\n";
+    std::cout << "  sound (loudness of the released renders)\n";
     check (rel.renders.size() == 12, "all reference renders are there");
+    auto power = [] (const float* x, size_t n) { double sum = 0.0; for (size_t i = 0; i < n; ++i) sum += (double) x[i] * x[i]; return sum; };
+    auto db = [] (double ratio) { return 10.0 * std::log10 (juce::jmax (1.0e-20, ratio)); };
     for (auto& spec : rel.renders)
     {
         const auto ref = fixture ("released-" + spec.name + ".f32");
         const auto* old = static_cast<const float*> (ref.getData());
+        std::vector<float> before;
         for (auto* v : versions)
         {
             const bool editorOpen = juce::String (v) == "0.1.1";   // an open window must not change the sound either
@@ -760,23 +764,16 @@ void testSound (const Released& rel)
             check (sameLength, what + ": length of the reference");
             if (! sameLength) continue;
 
-            double sum = 0.0, diff = 0.0;
-            for (size_t i = 0; i < now.tail.size(); ++i)
-            {
-                sum += (double) old[i] * old[i];
-                diff += ((double) now.tail[i] - old[i]) * ((double) now.tail[i] - old[i]);
-            }
-            const double db = diff > 0.0 ? 10.0 * std::log10 (diff / juce::jmax (1.0e-20, sum)) : -999.0;
-            int same = 0, first = -1;
-            for (int b = 0; b < kRenderBlocks; ++b)
-            {
-                if (now.hashes[(size_t) b] == spec.hashes[(size_t) b]) ++same;
-                else if (first < 0) first = b;
-            }
-            const auto result = juce::String (same) + " of " + juce::String (kRenderBlocks) + " blocks identical"
-                                + (first >= 0 ? ", first difference in block " + juce::String (first) + ", at the end " + juce::String (db, 1) + " dB" : juce::String());
-            std::cout << "    " << what << ": " << result << "\n";
-            check (db < kSoundToleranceDb, what + " sounds as before: " + result);
+            const size_t n = now.tail.size();
+            const double level = db (power (now.tail.data(), n) / juce::jmax (1.0e-20, power (old, n)));   // NaN fails the check
+            std::cout << "    " << what << ": " << juce::String (level, 2) << " dB\n";
+            check (std::abs (level) < kLoudnessToleranceDb, what + " is as loud as before: " + juce::String (level, 2) + " dB");
+
+            if (before.empty()) { before = now.tail; continue; }
+            std::vector<float> diff (n);
+            for (size_t i = 0; i < n; ++i) diff[i] = now.tail[i] - before[i];
+            const double apart = db (power (diff.data(), n) / juce::jmax (1.0e-20, power (before.data(), n)));
+            check (apart < kSoundToleranceDb, spec.name + " sounds the same from both versions: " + juce::String (apart, 1) + " dB");
         }
     }
 }

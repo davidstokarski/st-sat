@@ -12,7 +12,8 @@ Plugin-specific notes:
 
 - Parameters: `Source/Params.*` (IDs are permanent — never rename them). Per-band IDs are `b<n>_<suffix>`.
 - DSP: `Source/dsp/Engine.*` (oversampling → crossover → bands → Space → sum). Saturation styles in
-  `Source/dsp/Saturation*`; if a style's processing changes, regenerate `SaturationCalibration.h`
+  `Source/dsp/Saturation*`, built from the shell's analog parts (`st_shell/dsp/Analog.h`: Stage, Power, Magnetic, Iron, Bend; ST DC,
+  ST Comp, ST AG and ST Vox use its `Colour`); `StSatDspTests --analog` measures how they move; if a style's processing changes, regenerate `SaturationCalibration.h`
   (`StSatDspTests --calibrate --write`).
 - UI: `Source/ui/MultibandDisplay.*` (display), `Source/ui/Panels.*` (band bar, popovers, footer), `Source/PluginEditor.*`.
   The display fills the window down to the footer; the modulation tiles float over it and fold away with the footer's
