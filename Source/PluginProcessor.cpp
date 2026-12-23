@@ -240,6 +240,23 @@ void StSatProcessor::pushTap (std::array<st::AnalyzerSource, 2>& tap, const juce
     }
 }
 
+void StSatProcessor::runModulation (const juce::AudioBuffer<float>& chunk, int channels, int n) noexcept
+{
+    // Envelope followers: input is fed for this chunk, bands from the previous chunk.
+    for (int e = 0, num = modMatrix.getConfig().numEnvelopes; e < num; ++e)
+    {
+        const int src = modMatrix.getEnvelopeInputChoice (e);
+        if (src == 0)
+            modMatrix.feedEnvelopeInput (e, chunk.getArrayOfReadPointers(), channels, n);
+        else if (src - 1 < kMaxBands && bandEnvCount[(size_t) (src - 1)] > 0)
+        {
+            auto& bb = bandEnvBuffers[(size_t) (src - 1)];
+            modMatrix.feedEnvelopeInput (e, bb.getArrayOfReadPointers(), channels, bandEnvCount[(size_t) (src - 1)]);
+        }
+    }
+    modMatrix.advance (n);
+}
+
 void StSatProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     st::dsp::FastNoDenormals noDenormals;
@@ -271,7 +288,8 @@ void StSatProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
     }
 
     const bool modActive = modMatrix.hasActiveRoutes();
-    if (modActive)
+    const bool modRuns = modActive || openEditors.load (std::memory_order_relaxed) > 0;   // for the tiles; the sound only follows modActive
+    if (modRuns)
         if (auto* ph = getPlayHead())
             if (auto pos = ph->getPosition())
                 modMatrix.setTransport (*pos);
@@ -282,7 +300,7 @@ void StSatProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
     if (tapping) pushTap (displayTaps.in, buffer, channels, total);
 
     uint32_t envBandMask = 0;
-    if (modActive)
+    if (modRuns)
     {
         for (int e = 0, num = modMatrix.getConfig().numEnvelopes; e < num; ++e)
         {
@@ -302,6 +320,7 @@ void StSatProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
             const int n = juce::jmin (kChunk, total - start);
             float* ptrs[2] = { buffer.getWritePointer (0, start), channels > 1 ? buffer.getWritePointer (1, start) : nullptr };
             juce::AudioBuffer<float> chunk (ptrs, channels, n);
+            if (modRuns) runModulation (chunk, channels, n);
             engine.process (chunk, n);
         }
     }
@@ -313,20 +332,7 @@ void StSatProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
             float* ptrs[2] = { buffer.getWritePointer (0, start), channels > 1 ? buffer.getWritePointer (1, start) : nullptr };
             juce::AudioBuffer<float> chunk (ptrs, channels, n);
 
-            // Envelope followers: input is fed for this chunk, bands from the previous chunk.
-            for (int e = 0, num = modMatrix.getConfig().numEnvelopes; e < num; ++e)
-            {
-                const int src = modMatrix.getEnvelopeInputChoice (e);
-                if (src == 0)
-                    modMatrix.feedEnvelopeInput (e, chunk.getArrayOfReadPointers(), channels, n);
-                else if (src - 1 < kMaxBands && bandEnvCount[(size_t) (src - 1)] > 0)
-                {
-                    auto& bb = bandEnvBuffers[(size_t) (src - 1)];
-                    modMatrix.feedEnvelopeInput (e, bb.getArrayOfReadPointers(), channels, bandEnvCount[(size_t) (src - 1)]);
-                }
-            }
-            modMatrix.advance (n);
-
+            runModulation (chunk, channels, n);
             updateEngineSettings (true, tapping);
             engine.process (chunk, n);
         }

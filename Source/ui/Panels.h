@@ -126,4 +126,23 @@ private:
     std::vector<float> dividers;
 };
 
+//==============================================================================
+/** The notch in the middle of the footer's top edge: opens and closes the modulation section above it. Its arrow shows
+    where a click sends that section: down while it is open, up while it is closed. */
+class DrawerNotch : public juce::Button
+{
+public:
+    DrawerNotch();
+    static constexpr int width = 104, height = 17;
+
+    /** Eases the arrow and the hover light. `open` is how far the section is open (0..1). */
+    void update (double dt, float open);
+    void paintButton (juce::Graphics&, bool over, bool down) override;
+    bool hitTest (int x, int y) override;
+
+private:
+    st::Animated hover;
+    float openAmount = 1.0f;
+};
+
 } // namespace stsat

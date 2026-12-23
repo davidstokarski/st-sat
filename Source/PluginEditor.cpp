@@ -26,7 +26,7 @@ StSatEditor::StSatEditor (StSatProcessor& p)
     header.setBufferedToImage (true);
     header.toFront (false);
 
-    display.setHandleRange (104.0f, (float) panelY - 38.0f);   // the style name below a handle stays clear of the glass
+    modOpen.snap ((bool) proc.uiState.getProperty ("modulationOpen", true) ? 1.0f : 0.0f);
     display.onBandSelected = [this] (int b) { selectBand (b); };
     display.onTypeLevel = [this] (int b) { selectBand (b); bandPanel->typeLevel(); };
     display.onFrame = [this] (double dt) { animate (dt); };
@@ -43,16 +43,21 @@ StSatEditor::StSatEditor (StSatProcessor& p)
 
     modStrip = std::make_unique<st::ModulationStrip> (proc.modMatrix);
     getContent().addAndMakeVisible (*modStrip);
+    modStrip->toBehind (&glass);   // the band panel and the footer slide over the tiles
+    notch.onClick = [this] { setModulationOpen (! isModulationOpen()); };
+    getContent().addAndMakeVisible (notch);
     modBinder = std::make_unique<st::ModulationBinder> (proc.modMatrix, getContent());
     modBinder->attachStrip (modStrip.get());
     modTrails = std::make_unique<st::ModulationTrails> (proc.modMatrix, *modStrip, getContent());
     header.toFront (false);
     proc.param (ids::numBands).addListener (this);
+    ++proc.openEditors;
     relayout();
 }
 
 StSatEditor::~StSatEditor()
 {
+    --proc.openEditors;
     proc.param (ids::numBands).removeListener (this);
     cancelPendingUpdate();
     modTrails.reset();
@@ -108,7 +113,7 @@ void StSatEditor::selectBand (int b, bool animateChange, bool force)
         panelFade.snap (1.0f);
     }
 
-    bandPanel->setBounds (juce::roundToInt (panelX.current), panelY, FloatingBandPanel::width, FloatingBandPanel::height);
+    bandPanel->setBounds (juce::roundToInt (panelX.current), panelY(), FloatingBandPanel::width, FloatingBandPanel::height);
 
     if (reopen != PopoverKind::none) togglePopover (reopen);
     if (modBinder != nullptr) modBinder->refresh();
@@ -158,19 +163,57 @@ float StSatEditor::targetPanelX() const
     return juce::jlimit (8.0f, (float) designWidth - 8.0f - w, centre - w * 0.5f);
 }
 
+int StSatEditor::panelY() const
+{
+    return juce::roundToInt (juce::jmap (modOpen.current, (float) panelYClosed, (float) panelYOpen));
+}
+
+void StSatEditor::setModulationOpen (bool open)
+{
+    if (open == isModulationOpen()) return;
+    proc.uiState.setProperty ("modulationOpen", open, nullptr);
+    if (! open) modStrip->closePopover();
+    modOpen.setTarget (open ? 1.0f : 0.0f);
+}
+
+void StSatEditor::placeModulation()
+{
+    display.setHandleRange (104.0f, (float) panelY() - 38.0f);   // the style name below a handle stays clear of the glass
+    if (modStrip == nullptr) return;
+
+    // the tiles sink towards the footer as they fade; the trails go first, as their ends are on the move
+    const float open = modOpen.current;
+    modStrip->setBounds (0, modStripY + juce::roundToInt ((1.0f - open) * 36.0f), designWidth, st::ModulationStrip::preferredHeight);
+    modStrip->setAlpha (open);
+    modStrip->setVisible (open > 0.004f);
+    if (modTrails != nullptr)
+    {
+        const float trails = juce::jlimit (0.0f, 1.0f, (open - 0.7f) / 0.29f);
+        modTrails->setAlpha (trails);
+        modTrails->setVisible (trails > 0.0f);
+    }
+}
+
 void StSatEditor::animate (double dt)
 {
     if (bandPanel == nullptr) return;
+
+    if (! juce::exactlyEqual (modOpen.current, modOpen.target))
+    {
+        modOpen.tick (dt, 13.0f);
+        placeModulation();
+    }
+    notch.update (dt, modOpen.current);
 
     panelX.setTarget (targetPanelX());
     panelX.tick (dt, 11.0f);
     panelFade.setTarget (1.0f);
     panelFade.tick (dt, 14.0f);
 
-    bandPanel->setBounds (juce::roundToInt (panelX.current), panelY + juce::roundToInt ((1.0f - panelFade.current) * 5.0f),
+    bandPanel->setBounds (juce::roundToInt (panelX.current), panelY() + juce::roundToInt ((1.0f - panelFade.current) * 5.0f),
                           FloatingBandPanel::width, FloatingBandPanel::height);
     bandPanel->setAlpha (panelFade.current);
-    glass.setGlassBounds ({ bandPanel->getX(), panelY, FloatingBandPanel::width, FloatingBandPanel::height });
+    glass.setGlassBounds ({ bandPanel->getX(), panelY(), FloatingBandPanel::width, FloatingBandPanel::height });
 
     if (outgoingPanel != nullptr)
     {
@@ -179,7 +222,7 @@ void StSatEditor::animate (double dt)
         else
         {
             outgoingPanel->setAlpha (outgoingFade.current);
-            outgoingPanel->setTopLeftPosition (bandPanel->getX(), panelY);   // stays on the glass while that slides over
+            outgoingPanel->setTopLeftPosition (bandPanel->getX(), panelY());   // stays on the glass while that slides over
         }
     }
 
@@ -193,7 +236,7 @@ void StSatEditor::animate (double dt)
         const int w = popover->getWidth() > 0 ? popover->getWidth() : (popoverKind == PopoverKind::space ? SpacePopover::width : DynamicsPopover::width);
         const int h = popoverKind == PopoverKind::space ? SpacePopover::height : DynamicsPopover::height;
         const int x = juce::jlimit (8 - m, designWidth - 8 + m - w, anchor.x - w / 2);
-        const int y = panelY - h + m - 6 + juce::roundToInt ((1.0f - popoverFade.current) * 10.0f);
+        const int y = panelY() - h + m - 6 + juce::roundToInt ((1.0f - popoverFade.current) * 10.0f);
         popover->setBounds (x, y, popoverKind == PopoverKind::space ? SpacePopover::width : DynamicsPopover::width, h);
         popover->setAlpha (popoverFade.current);
     }
@@ -261,8 +304,8 @@ void StSatEditor::layout (juce::Rectangle<int>)
     if (multiView != nullptr) multiView->setBounds (all);
     headerStrip.setBounds (all.withHeight (headerHeight));
     footer.setBounds (all.removeFromBottom (footerHeight));
-    if (modStrip != nullptr)
-        modStrip->setBounds (0, modStripY, designWidth, st::ModulationStrip::preferredHeight);
+    notch.setBounds ((designWidth - DrawerNotch::width) / 2, footer.getY() + 1 - DrawerNotch::height, DrawerNotch::width, DrawerNotch::height);
+    placeModulation();
     panelX.snap (targetPanelX());
     animate (0.0);
 }

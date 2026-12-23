@@ -15,6 +15,8 @@ Plugin-specific notes:
   `Source/dsp/Saturation*`; if a style's processing changes, regenerate `SaturationCalibration.h`
   (`StSatDspTests --calibrate --write`).
 - UI: `Source/ui/MultibandDisplay.*` (display), `Source/ui/Panels.*` (band bar, popovers, footer), `Source/PluginEditor.*`.
+  The display fills the window down to the footer; the modulation tiles float over it and fold away with the footer's
+  notch (`DrawerNotch`, `StSatEditor::setModulationOpen`, kept in `uiState` as `modulationOpen`).
 - Verify: `StSatPluginTests` (stress), `StSatPluginTests --snapshot <dir>` (look at the PNGs), `auval -v aufx Stst StAu`.
   Website videos: `StSatPluginTests --video <dir> [scene ...]` (`tests/VideoRender.cpp`, on the shell's
   `st_shell/testing/st_video.h`): scenes drum-bus, vocal-space.

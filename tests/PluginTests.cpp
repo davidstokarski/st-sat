@@ -49,12 +49,14 @@ float runNoise (StSatProcessor& p, int blocks, int blockSize, bool& finite, doub
 struct Snapshotter : juce::Timer
 {
     struct Job { std::function<void()> setup; juce::String name; float scale = 1.0f;
-                 std::function<void (juce::Component&)> afterOpen; };
+                 std::function<void (juce::Component&)> afterOpen = {}; int frames = 50;
+                 std::function<void (juce::AudioBuffer<float>&, juce::int64 start)> audio = {}; };   // instead of the noise
     StSatProcessor& p;
     juce::File dir;
     std::vector<Job> jobs;
     size_t index = 0;
     int ticks = 0;
+    juce::int64 samples = 0;
     bool opened = false;
     std::unique_ptr<juce::AudioProcessorEditor> ed;
 
@@ -74,11 +76,20 @@ struct Snapshotter : juce::Timer
         }
 
         bool f = true;
-        runNoise (p, 4, 256, f);
+        if (auto& audio = jobs[index].audio)
+            for (int i = 0; i < 4; ++i, samples += 256)
+            {
+                juce::AudioBuffer<float> buf (2, 256);
+                juce::MidiBuffer midi;
+                audio (buf, samples);
+                p.processBlock (buf, midi);
+            }
+        else
+            runNoise (p, 4, 256, f);
 
         if (! opened && ticks > 6 && jobs[index].afterOpen) { jobs[index].afterOpen (*ed); opened = true; }
 
-        if (++ticks > 50)
+        if (++ticks > jobs[index].frames)
         {
             auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 2.0f);
             auto file = dir.getChildFile (jobs[index].name + ".png");
@@ -187,6 +198,92 @@ static int runTests()
         gestureEditor->setSize (StSatEditor::designWidth, StSatEditor::designHeight);
         const int tried = st::testing::checkGestures (*gestureEditor, [] (bool ok, const juce::String& what) { if (! ok) check (false, what); });
         check (tried > 9, "gestures: " + juce::String (tried) + " knobs and values type on double-click and reset on Cmd-click");
+    }
+
+    // ---- The notch closes and opens the modulation section; the session remembers it; the display always reaches the footer
+    {
+        auto find = [] (juce::Component& root, auto* type) { using T = std::remove_pointer_t<decltype (type)>;
+            std::function<T* (juce::Component&)> rec = [&] (juce::Component& c) -> T*
+            {
+                if (auto* t = dynamic_cast<T*> (&c)) return t;
+                for (auto* ch : c.getChildren()) if (auto* t = rec (*ch)) return t;
+                return nullptr;
+            };
+            return rec (root); };
+        struct View { std::unique_ptr<juce::AudioProcessorEditor> ed; StSatEditor* sat; st::ModulationStrip* strip; stsat::FloatingBandPanel* panel;
+                      stsat::DrawerNotch* notch; stsat::MultibandDisplay* display; stsat::FooterBar* footer; };
+        auto open = [find] (StSatProcessor& q)
+        {
+            View v;
+            v.ed.reset (q.createEditor());
+            v.ed->setSize (StSatEditor::designWidth, StSatEditor::designHeight);
+            v.sat = dynamic_cast<StSatEditor*> (v.ed.get());
+            v.strip = find (*v.ed, (st::ModulationStrip*) nullptr);
+            v.panel = find (*v.ed, (stsat::FloatingBandPanel*) nullptr);
+            v.notch = find (*v.ed, (stsat::DrawerNotch*) nullptr);
+            v.display = find (*v.ed, (stsat::MultibandDisplay*) nullptr);
+            v.footer = find (*v.ed, (stsat::FooterBar*) nullptr);
+            return v;
+        };
+        p.uiState.removeProperty ("modulationOpen", nullptr);
+        auto v = open (p);
+        check (v.sat->isModulationOpen() && v.strip->isVisible() && v.panel->getY() == StSatEditor::panelYOpen, "modulation section open by default");
+        check (! p.uiState.hasProperty ("modulationOpen"), "opening the window does not write the section's state");
+        check (v.display->getBottom() == v.footer->getY() && v.display->getBottom() > v.strip->getY() + 100, "the display runs behind the modulation tiles");
+        v.strip->showPopover (0);
+        v.notch->onClick();
+        st::pumpMessages (1.5);
+        check (! v.sat->isModulationOpen() && ! v.strip->isVisible() && v.strip->getPopover() == nullptr, "the notch closes the section and its popover");
+        check (v.panel->getY() == StSatEditor::panelYClosed && v.panel->getBottom() < v.notch->getY(), "the band panel moves down, clear of the notch");
+        juce::MemoryBlock saved;
+        p.getStateInformation (saved);
+        {
+            StSatProcessor q;
+            q.setStateInformation (saved.getData(), (int) saved.getSize());
+            st::pumpMessages (0.02);
+            auto w = open (q);
+            check (! w.sat->isModulationOpen() && ! w.strip->isVisible() && w.panel->getY() == StSatEditor::panelYClosed, "a closed section stays closed in the session");
+        }
+        v.notch->onClick();
+        st::pumpMessages (1.5);
+        check (v.strip->isVisible() && juce::exactlyEqual (v.strip->getAlpha(), 1.0f) && v.strip->getY() == StSatEditor::modStripY
+               && v.panel->getY() == StSatEditor::panelYOpen, "the notch opens the section again");
+        v.ed.reset();
+        p.uiState.removeProperty ("modulationOpen", nullptr);
+    }
+
+    // ---- With nothing routed the sources still move while the window is open, and that changes nothing in the sound
+    {
+        auto render = [] (bool window, float& phase, float& env)
+        {
+            StSatProcessor q;
+            q.setPlayConfigDetails (2, 2, 48000.0, 256);
+            q.prepareToPlay (48000.0, 256);
+            setParam (q, stsat::ids::numBands, 3.0f);
+            if (window) ++q.openEditors;   // what an editor does; without its analyser, so this alone is compared
+            juce::AudioBuffer<float> buf (2, 256), all (2, 256 * 100);
+            juce::MidiBuffer midi;
+            juce::Random rng (7);
+            for (int b = 0; b < 100; ++b)
+            {
+                for (int c = 0; c < 2; ++c) for (int i = 0; i < 256; ++i) buf.setSample (c, i, rng.nextFloat() * 0.5f - 0.25f);
+                q.processBlock (buf, midi);
+                for (int c = 0; c < 2; ++c) all.copyFrom (c, b * 256, buf, c, 0, 256);
+            }
+            phase = q.modMatrix.getLfoPhase (0);
+            env = q.modMatrix.getSourceValueNormalised (q.modMatrix.getSourceIndex (st::mod::SourceId::envelope (0)));
+            return all;
+        };
+        float phaseOff = 0.0f, envOff = 0.0f, phaseOn = 0.0f, envOn = 0.0f;
+        const auto closed = render (false, phaseOff, envOff), open = render (true, phaseOn, envOn);
+        check (std::abs (phaseOn - phaseOff) > 0.01f && envOn > envOff + 0.1f, "unrouted LFOs and envelopes run while the window is open");
+        float worst = 0.0f;
+        for (int c = 0; c < 2; ++c) for (int i = 0; i < closed.getNumSamples(); ++i) worst = juce::jmax (worst, std::abs (closed.getSample (c, i) - open.getSample (c, i)));
+        check (juce::exactlyEqual (worst, 0.0f), "the open window does not change the sound (difference " + juce::String (worst) + ")");
+        std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
+        check (p.openEditors == 1, "an open editor is counted");
+        ed.reset();
+        check (p.openEditors == 0, "a closed editor is not");
     }
 
     // ---- Multiview: ST Sat's own module, editable; a second instance on the same track joins the row
@@ -331,6 +428,73 @@ struct SnapshotApp : juce::JUCEApplicationBase
             if (auto* strip = dynamic_cast<st::ModulationStrip*> (find (ed, [] (juce::Component& c) { return dynamic_cast<st::ModulationStrip*> (&c) != nullptr; })))
                 strip->showPopover (0);
         } });
+
+        // the modulation section: closed, on its way, with every tile and band
+        auto modulated = [&p, load]
+        {
+            load ("Up & Down Multiband");
+            p.modMatrix.addRouting (st::mod::SourceId::lfo (0), stsat::ids::band (0, "drive"), 0.3f);
+            p.uiState.setProperty ("selectedBand", 0, nullptr);
+            p.uiState.setProperty ("modulationOpen", true, nullptr);
+        };
+        auto toggle = [] (juce::Component& ed) { auto& e = dynamic_cast<StSatEditor&> (ed); e.setModulationOpen (! e.isModulationOpen()); };
+        snap->jobs.push_back ({ modulated, "08_modulation_closing", 1.0f, toggle, 11 });
+        snap->jobs.push_back ({ modulated, "09_modulation_closed", 1.0f, toggle });
+        snap->jobs.push_back ({ {}, "10_modulation_closed_space", 1.0f, [find] (juce::Component& ed)
+        {
+            if (auto* panel = dynamic_cast<stsat::FloatingBandPanel*> (find (ed, [] (juce::Component& c) { return dynamic_cast<stsat::FloatingBandPanel*> (&c) != nullptr; })))
+                if (panel->onSpaceDetail) panel->onSpaceDetail();
+        } });
+        snap->jobs.push_back ({ {}, "11_modulation_closed_small", 0.75f });
+        snap->jobs.push_back ({ [&p, modulated]
+        {
+            modulated();
+            p.presets.loadPreset (0);
+            while (p.getNumBands() < stsat::kMaxBands) p.addBand (60.0f * std::pow (3.0f, (float) p.getNumBands()));
+            for (int i = 0; i < p.modMatrix.getNumSources(); ++i) p.modMatrix.setSourceShown (p.modMatrix.getSourceId (i), true);
+        }, "12_modulation_all_tiles" });
+
+        // the README's and the website's pictures: a chord on a kick, so what each band adds shows in its colour
+        auto hero = [&p, load]
+        {
+            load ("Drum Smash");
+            p.modMatrix.clearRoutings();
+            for (int i = 0; i < p.modMatrix.getNumSources(); ++i)
+            {
+                const auto id = p.modMatrix.getSourceId (i);
+                p.modMatrix.setSourceShown (id, id == st::mod::SourceId::lfo (0) || id == st::mod::SourceId::envelope (0) || id == st::mod::SourceId::macro (0));
+            }
+            auto set = [&p] (int b, const char* id, float v) { setParam (p, stsat::ids::band (b, id), v); };
+            set (0, "level", -7.0f);
+            set (1, "level", 4.5f);
+            set (2, "level", -3.0f);
+            set (1, "drive", 18.5f);
+            set (1, "drive_spread", 7.0f);
+            set (1, "fb", 12.0f);
+            set (1, "space_mix", 20.0f);
+            set (1, "tone_low", 7.0f);
+            set (1, "tone_lmid", -4.5f);
+            set (1, "tone_hmid", 1.5f);
+            set (1, "tone_high", 9.0f);
+            setParam (p, p.modMatrix.getParamId (st::mod::SourceId::lfo (0), st::mod::ids::sync), 0.0f);
+            auto& macro = p.param (p.modMatrix.getParamId (st::mod::SourceId::macro (0)));
+            macro.setValueNotifyingHost (0.5f);
+            p.modMatrix.addRouting (st::mod::SourceId::lfo (0), stsat::ids::band (1, "drive"), 0.2f);
+            p.uiState.setProperty ("selectedBand", 1, nullptr);
+            p.uiState.setProperty ("modulationOpen", true, nullptr);
+        };
+        auto chord = [] (juce::AudioBuffer<float>& buf, juce::int64 start)
+        {
+            static constexpr std::pair<double, double> tones[] { { 62.0, 0.20 }, { 125.0, 0.20 }, { 250.0, 0.16 }, { 335.0, 0.11 }, { 700.0, 0.05 }, { 9000.0, 0.004 } };
+            for (int i = 0; i < buf.getNumSamples(); ++i)
+            {
+                double v = 0.0;
+                for (auto& [hz, gain] : tones) v += gain * std::sin (juce::MathConstants<double>::twoPi * hz * (double) (start + i) / 48000.0);
+                for (int c = 0; c < buf.getNumChannels(); ++c) buf.setSample (c, i, (float) v);
+            }
+        };
+        snap->jobs.push_back ({ hero, "20_hero", 1.0f, {}, 90, chord });
+        snap->jobs.push_back ({ {}, "21_hero_folded", 1.0f, toggle, 90, chord });
         snap->startTimerHz (60);
     }
 };

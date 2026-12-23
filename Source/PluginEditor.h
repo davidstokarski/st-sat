@@ -10,7 +10,8 @@ public:
     ~StSatEditor() override;
 
     static constexpr int designWidth = 1040, designHeight = 690;
-    static constexpr int displayHeight = 478, panelY = 330, modStripY = 486, footerHeight = 40;
+    static constexpr int footerHeight = 40, displayHeight = designHeight - footerHeight;
+    static constexpr int panelYOpen = 330, panelYClosed = 476, modStripY = 486;   // the band panel moves down when the modulation section closes
 
 private:
     StSatProcessor& proc;
@@ -28,9 +29,11 @@ private:
     std::unique_ptr<st::ModulationBinder> modBinder;
     std::unique_ptr<st::ModulationTrails> modTrails;
     stsat::FooterBar footer;
+    stsat::DrawerNotch notch;
     std::unique_ptr<st::MultiView> multiView;
 
     st::Animated panelX, panelFade, outgoingFade, popoverFade;
+    st::Animated modOpen;                      // the modulation section: 0 closed .. 1 open
     int selectedBand = 0;
 
     void layout (juce::Rectangle<int> body) override;
@@ -46,9 +49,15 @@ public:
     void openMultiView() { if (multiView == nullptr) toggleMultiView(); }
     st::MultiView* getMultiView() noexcept { return multiView.get(); }
 
+    /** Opens or closes the modulation section (LFOs, envelopes, macros). Saved with the session. */
+    void setModulationOpen (bool open);
+    bool isModulationOpen() const noexcept { return modOpen.target > 0.5f; }
+
 private:
     void animate (double dt);
     float targetPanelX() const;
+    int panelY() const;
+    void placeModulation();
 
     void parameterValueChanged (int, float) override { triggerAsyncUpdate(); }
     void parameterGestureChanged (int, bool) override {}
