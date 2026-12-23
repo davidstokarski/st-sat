@@ -27,11 +27,6 @@ inline st::dsp::Float4 smax4 (st::dsp::Float4 z, st::dsp::Float4 k2) noexcept
 
 /** Algebraic soft saturator, slope 1 at 0, ceiling +-1. Gentler knee than tanh. */
 inline float algSat (float x) noexcept { return x / std::sqrt (1.0f + x * x); }
-inline st::dsp::Float4 algSat4 (st::dsp::Float4 x) noexcept
-{
-    using namespace st::dsp;
-    return x / squareRoot (four (1.0f) + x * x);
-}
 
 /** Rational tanh approximation (exact +-1 and zero slope at |x| = 3). */
 inline float fastTanh (float x) noexcept
@@ -39,13 +34,6 @@ inline float fastTanh (float x) noexcept
     x = std::clamp (x, -3.0f, 3.0f);
     const float x2 = x * x;
     return x * (27.0f + x2) / (27.0f + 9.0f * x2);
-}
-inline st::dsp::Float4 fastTanh4 (st::dsp::Float4 x) noexcept
-{
-    using namespace st::dsp;
-    x = larger (smaller (x, four (3.0f)), four (-3.0f));
-    const Float4 x2 = x * x;
-    return x * (four (27.0f) + x2) / (four (27.0f) + four (9.0f) * x2);
 }
 
 /** Asymmetric algebraic saturator: slope 1 at 0, ceilings +1/kp and -1/kn (C2 at 0). */
@@ -68,11 +56,6 @@ inline st::dsp::Float4 rootSat4 (st::dsp::Float4 x) noexcept
     using namespace st::dsp;
     return x / squareRoot (squareRoot (four (1.0f) + x * x));
 }
-inline float rootSatSlope (float x) noexcept
-{
-    const float a = 1.0f + x * x;
-    return (1.0f + 0.5f * x * x) / (a * std::sqrt (std::sqrt (a)));
-}
 
 /** Smooth-knee clipper: linear around 0, approaches +tPos / -tNeg with knee width k. f(0) = 0. */
 inline float kneeClipOff (float tPos, float tNeg, float k) noexcept { return smax (-tPos, k) - smax (-tNeg, k); }
@@ -91,31 +74,6 @@ inline float kneeClipSym (float x, float t, float k) noexcept
 inline st::dsp::Float4 kneeClip4 (st::dsp::Float4 x, st::dsp::Float4 tPos, st::dsp::Float4 tNeg, st::dsp::Float4 k2, st::dsp::Float4 off) noexcept
 {
     return x - smax4 (x - tPos, k2) + smax4 (-x - tNeg, k2) + off;
-}
-
-/** Fast asinh(x), accurate to < 2.5e-7 (-132 dB) across all x (exact Taylor near 0, quickLog elsewhere). */
-inline float fastAsinh (float x) noexcept
-{
-    const float a = std::abs (x);
-    float r;
-    if (a < 0.25f)
-    {
-        const float a2 = a * a;
-        r = a * (1.0f + a2 * (-0.16666667f + a2 * (0.075f + a2 * (-0.044642857f + a2 * 0.030381944f))));
-    }
-    else
-        r = st::dsp::quickLog (a + std::sqrt (a * a + 1.0f));
-    return x < 0.0f ? -r : r;
-}
-inline st::dsp::Float4 fastAsinh4 (st::dsp::Float4 x) noexcept
-{
-    using namespace st::dsp;
-    const Float4 a = magnitude (x);
-    const Float4 a2 = a * a;
-    const Float4 small = a * (four (1.0f) + a2 * (four (-0.16666667f) + a2 * (four (0.075f) + a2 * (four (-0.044642857f) + a2 * four (0.030381944f)))));
-    const Float4 big = quickLog (a + squareRoot (a2 + four (1.0f)));
-    const Float4 r = ifLarger (four (0.25f), a, small, big);
-    return ifLarger (four (0.0f), x, -r, r);
 }
 
 /** sin() approximation, accurate to ~2e-4 for any argument (range reduced). */
@@ -151,125 +109,6 @@ inline double fastTan (double x) noexcept
     const double x2 = x * x;
     return x * (15.0 - x2) / (15.0 - 6.0 * x2);
 }
-
-//==============================================================================
-// Triode model: Child-Langmuir 3/2 law with smooth cutoff, grid-conduction
-// compression of positive swings and plate-current limiting (load line).
-// Normalised so that triode(0) = 0 and slope at idle = 1. Asymmetric ceilings
-// (~ +1.85 / -0.8): mostly 2nd harmonic at low level, grows richer when pushed.
-
-inline float triodeRaw (float v) noexcept
-{
-    const float vg = v - 0.85f * smax (v - 0.5f, 0.35f);
-    const float s  = smax (1.0f + vg, 0.25f);
-    const float i  = s * std::sqrt (s);
-    const float r  = i * (1.0f / 3.0f);
-    return i / std::sqrt (1.0f + r * r);
-}
-
-struct TriodeConsts { float idle, invSlope; };
-
-inline TriodeConsts makeTriodeConsts() noexcept
-{
-    const float h = 1.0e-3f;
-    const float idle = triodeRaw (0.0f);
-    const float slope = (triodeRaw (h) - triodeRaw (-h)) / (2.0f * h);
-    return { idle, 1.0f / slope };
-}
-
-inline const TriodeConsts kTriode = makeTriodeConsts();
-
-inline float triodeExact (float v) noexcept { return (triodeRaw (v) - kTriode.idle) * kTriode.invSlope; }
-
-/** The triode curve is used in many cascaded stages, so it is tabulated once (8k points over
-    the useful grid range) and read back with Catmull-Rom interpolation: error < 1e-6, ~3x cheaper.
-    Outside [-4, 60] the exact curve is flat to within 1e-3 (cutoff / plate limit). */
-struct TriodeTable
-{
-    static constexpr int size = 8192;
-    static constexpr float lo = -4.0f, hi = 60.0f;
-    static constexpr float step = (hi - lo) / (float) size, invStep = (float) size / (hi - lo);
-    float v[size + 4] {};
-
-    TriodeTable() noexcept
-    {
-        for (int i = 0; i < size + 4; ++i)
-            v[i] = triodeExact (lo + (float) (i - 1) * step);   // v[1] corresponds to x = lo
-    }
-
-    float operator() (float x) const noexcept
-    {
-        // limited so that not a number lands on 0 too (std::clamp would pass it on, and (int) of it is undefined)
-        const float raw = (x - lo) * invStep, top = (float) size - 1.0e-3f;
-        const float pos = raw > 0.0f ? (raw < top ? raw : top) : 0.0f;
-        const int i = (int) pos;
-        const float t = pos - (float) i;
-        const float* p = v + i;   // p[0..3] = points i-1 .. i+2
-        const float a = p[0], b = p[1], c = p[2], d = p[3];
-        return b + 0.5f * t * (c - a + t * (2.0f * a - 5.0f * b + 4.0f * c - d + t * (3.0f * (b - c) + d - a)));
-    }
-};
-
-inline const TriodeTable kTriodeTable;
-
-inline float triode (float v) noexcept { return kTriodeTable (v); }
-inline st::dsp::Float4 triode4 (st::dsp::Float4 x) noexcept
-{
-    using namespace st::dsp;
-    const Float4 pos = smaller (larger ((x - four (TriodeTable::lo)) * four (TriodeTable::invStep), four (0.0f)),
-                                four ((float) TriodeTable::size - 1.0e-3f));
-    alignas (16) float pArr[4];
-    store4 (pArr, pos);
-    const int i0 = (int) pArr[0], i1 = (int) pArr[1], i2 = (int) pArr[2], i3 = (int) pArr[3];
-    alignas (16) const float iArr[4] = { (float) i0, (float) i1, (float) i2, (float) i3 };
-    const Float4 t = pos - load4 (iArr);
-    Float4 a = load4 (kTriodeTable.v + i0), b = load4 (kTriodeTable.v + i1),
-           c = load4 (kTriodeTable.v + i2), d = load4 (kTriodeTable.v + i3);
-    transpose (a, b, c, d);
-    return b + four (0.5f) * t * (c - a + t * (four (2.0f) * a - four (5.0f) * b + four (4.0f) * c - d
-                                               + t * (four (3.0f) * (b - c) + d - a)));
-}
-
-/** Push-pull pair of triodes: even orders cancel, symmetric ceiling ~1.3. */
-inline float pushPull (float v) noexcept { return 0.5f * (triode (v) - triode (-v)); }
-inline st::dsp::Float4 pushPull4 (st::dsp::Float4 v) noexcept { return st::dsp::four (0.5f) * (triode4 (v) - triode4 (-v)); }
-
-/** Bipolar transistor (common emitter, normalised): exponential expansion upwards, soft cutoff to -1. */
-inline float bjt (float v) noexcept
-{
-    v = std::clamp (v, -14.0f, 3.0f);
-    if (std::abs (v) < 0.25f)
-        return v * (1.0f + v * (0.5f + v * (0.16666667f + v * (0.041666668f + v * (0.0083333338f + v * 0.0013888889f)))));
-    return st::dsp::quickExp (v) - 1.0f;
-}
-inline st::dsp::Float4 bjt4 (st::dsp::Float4 v) noexcept
-{
-    using namespace st::dsp;
-    v = larger (smaller (v, four (3.0f)), four (-14.0f));
-    const Float4 small = v * (four (1.0f) + v * (four (0.5f) + v * (four (0.16666667f) + v * (four (0.041666668f) + v * (four (0.0083333338f) + v * four (0.0013888889f))))));
-    const Float4 big = quickExp (v) - four (1.0f);
-    return ifLarger (four (0.25f), magnitude (v), small, big);
-}
-
-/** Biased algebraic stage with static offset removed and unity slope: even + odd harmonics. */
-struct BiasedAlg
-{
-    float bias = 0.0f, offset = 0.0f, norm = 1.0f;
-
-    void set (float b) noexcept
-    {
-        bias = b;
-        offset = algSat (b);
-        norm = std::pow (1.0f + b * b, 1.5f);
-    }
-
-    float operator() (float x) const noexcept { return (algSat (x + bias) - offset) * norm; }
-    st::dsp::Float4 apply4 (st::dsp::Float4 x) const noexcept
-    {
-        using namespace st::dsp;
-        return (algSat4 (x + four (bias)) - four (offset)) * four (norm);
-    }
-};
 
 //==============================================================================
 // Linear building blocks (double state: robust at 768 kHz with very low cutoffs)
@@ -425,31 +264,6 @@ struct Env
     }
 
     float value() const noexcept { return (float) s; }
-};
-
-/** Rate-independent magnetic memory: a play (backlash) operator, lightly smoothed. */
-struct Hysteresis
-{
-    double m = 0.0, leak = 0.0;
-    OnePole smooth;
-
-    void prepare (double fs) noexcept
-    {
-        smooth.setCutoff (15000.0, fs);
-        leak = 1.0 - std::exp (-1.0 / (0.02 * fs));   // remanence relaxes over ~20 ms (no stuck offsets)
-    }
-
-    void reset() noexcept { m = 0.0; smooth.reset(); }
-
-    float tick (float x, float width) noexcept
-    {
-        const double xd = x, w = width;
-        m -= m * leak;
-        if (xd > m + w)      m = xd - w;
-        else if (xd < m - w) m = xd + w;
-        if (std::abs (m) < 1.0e-25) m = 0.0;
-        return (float) smooth.lp (m);
-    }
 };
 
 } // namespace stsat::detail

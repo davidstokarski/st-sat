@@ -31,7 +31,9 @@ On Windows (64-bit, VST3), extract the zip and run `Install.cmd`, or copy `ST Sa
   on each track's row, all editable from here (ST Sat's module: a drive per band, mix and output, over its spectrum)
 - Up to 6 bands with phase-coherent Linkwitz–Riley crossovers (12/24/48 dB/oct); drag crossovers and band levels
   right on the spectrum, double-click to add a band
-- 27 saturation styles across Tube, Tape, Saturation, Amp, Clip and FX, with loudness-calibrated auto gain
+- 27 saturation styles across Tube, Tape, Saturation, Amp, Clip and FX, with loudness-calibrated auto gain. The tubes, tapes,
+  transformers and amps are modelled on the hardware: resting points that move with the playing, tape that gives way at loud
+  highs first, iron that works on the lows, supplies that sag
 - Per band: Drive (rim = stereo drive spread), Dynamics (upward + downward compression / expansion with thresholds,
   ratios, attack, release, pre/post), resonant Feedback + frequency, 4-band Tone EQ, Mix, Level (rim = pan),
   stereo / mid / side / left / right processing, solo / mute / bypass

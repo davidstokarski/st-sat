@@ -30,14 +30,12 @@ So every render uses a new instance and the same number of blocks before playbac
 
 ## Exact or with a tolerance
 
-- Optimised arm64 Mac builds (the references' own arithmetic): loaded values and every block of sound must be identical.
-  Values that went through a second save or preset may be off by 2e-7, because the released versions are too (ranges without
-  steps: LFO rates, envelope times). There the test compares the numbers both write to the session file, exactly.
-- Other builds (Intel, Windows, Debug): values 1e-6, sound -70 dB RMS at the end of the render. The same code built for arm64
-  without fused multiply-add, which is how those round, is -81 dB (`dense_44k_333`) to -129 dB off.
-
-If a new compiler breaks "identical" in *every* render, `default` included, by less than about -80 dB, build the tag
-`v0.1.1` with that compiler: if it differs in the same way, the sound engine hasn't changed.
+- Optimised arm64 Mac builds (the references' own arithmetic): loaded values must be identical. Values that went through a
+  second save or preset may be off by 2e-7, because the released versions are too (ranges without steps: LFO rates, envelope
+  times). There the test compares the numbers both write to the session file, exactly.
+- Other builds (Intel, Windows, Debug): values 1e-6.
+- Sound: since the saturation styles were rebuilt (after 0.2.1) the reference renders are only a reference for loudness: 3 dB.
+  Soft Clip, Hard Clip and the FX styles were not touched. A session saved by 0.1.0 and by 0.1.1 has to give the same sound.
 
 ## A new release
 
