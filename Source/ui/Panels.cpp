@@ -542,4 +542,59 @@ void FooterBar::resized()
     dividers.push_back ((float) input.getX() - 12.0f);
 }
 
+//==============================================================================
+DrawerNotch::DrawerNotch() : juce::Button ("Modulation section")
+{
+    setTooltip ("Show or hide the LFOs, envelopes and macros");
+    setMouseCursor (juce::MouseCursor::PointingHandCursor);
+    setMouseClickGrabsKeyboardFocus (false);
+}
+
+void DrawerNotch::update (double dt, float open)
+{
+    hover.setTarget (isOver() ? 1.0f : 0.0f);
+    const bool moving = hover.tick (dt, 16.0f);
+    if (! moving && juce::exactlyEqual (open, openAmount)) return;
+    openAmount = open;
+    repaint();
+}
+
+bool DrawerNotch::hitTest (int x, int)
+{
+    return x >= 14 && x < getWidth() - 14;   // not the thin feet of the curve
+}
+
+void DrawerNotch::paintButton (juce::Graphics& g, bool, bool down)
+{
+    const auto& t = st::Theme::get();
+    const float w = (float) getWidth(), h = (float) getHeight(), top = 0.8f, base = h - 0.5f;
+
+    // the footer's edge swells up into a small tab and runs out flat on both sides
+    juce::Path edge;
+    edge.startNewSubPath (0.0f, base);
+    edge.cubicTo (16.0f, base, 15.0f, top, 32.0f, top);
+    edge.lineTo (w - 32.0f, top);
+    edge.cubicTo (w - 15.0f, top, w - 16.0f, base, w, base);
+    juce::Path face (edge);
+    face.lineTo (w, h);
+    face.lineTo (0.0f, h);
+    face.closeSubPath();
+
+    const auto footer = t.bg0.interpolatedWith (t.bg1, 0.72f);
+    g.setGradientFill (juce::ColourGradient (footer.interpolatedWith (t.bg4, 0.25f + 0.35f * hover.current + (down ? 0.15f : 0.0f)), 0.0f, top, footer, 0.0f, h, false));
+    g.fillPath (face);
+    juce::ColourGradient light (juce::Colours::white.withAlpha (0.08f), 0.0f, 0.0f, juce::Colours::white.withAlpha (0.08f), w, 0.0f, false);
+    light.addColour (0.5, juce::Colours::white.withAlpha (0.17f + 0.10f * hover.current));
+    g.setGradientFill (light);
+    g.strokePath (edge, juce::PathStrokeType (0.9f));
+
+    const float cx = w * 0.5f, cy = h * 0.5f + 0.6f, bend = 2.1f * (2.0f * openAmount - 1.0f);
+    juce::Path arrow;
+    arrow.startNewSubPath (cx - 5.2f, cy - bend);
+    arrow.lineTo (cx, cy + bend);
+    arrow.lineTo (cx + 5.2f, cy - bend);
+    g.setColour (t.textDim.interpolatedWith (t.text, 0.25f + 0.75f * hover.current));
+    g.strokePath (arrow, juce::PathStrokeType (1.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+}
+
 } // namespace stsat

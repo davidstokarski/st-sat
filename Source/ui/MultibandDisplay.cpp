@@ -55,6 +55,17 @@ float MultibandDisplay::yForDrive (float db) const noexcept
     return handleBottom + (handleTop - handleBottom) * t;
 }
 
+void MultibandDisplay::setHandleRange (float topY, float bottomY)
+{
+    if (juce::exactlyEqual (topY, handleTop) && juce::exactlyEqual (bottomY, handleBottom)) return;
+    // the handles move with the range rather than chasing it
+    const float k = (bottomY - topY) / juce::jmax (1.0f, handleBottom - handleTop);
+    for (auto& y : handleY) y.snap (topY + (y.current - handleTop) * k);
+    handleTop = topY;
+    handleBottom = bottomY;
+    repaint();
+}
+
 float MultibandDisplay::driveForY (float y) const noexcept
 {
     const float t = juce::jlimit (0.0f, 1.0f, (handleBottom - y) / juce::jmax (1.0f, handleBottom - handleTop));

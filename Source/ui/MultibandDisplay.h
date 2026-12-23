@@ -25,7 +25,7 @@ public:
     void setAnalyzerMode (AnalyzerMode m);
 
     /** Vertical range used for band handles (local y): top of travel and bottom of travel. */
-    void setHandleRange (float topY, float bottomY) { handleTop = topY; handleBottom = bottomY; }
+    void setHandleRange (float topY, float bottomY);
 
     float getBandCentreX (int band) const;
     juce::Range<float> getBandXRange (int band) const;

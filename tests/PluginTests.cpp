@@ -49,7 +49,7 @@ float runNoise (StSatProcessor& p, int blocks, int blockSize, bool& finite, doub
 struct Snapshotter : juce::Timer
 {
     struct Job { std::function<void()> setup; juce::String name; float scale = 1.0f;
-                 std::function<void (juce::Component&)> afterOpen; };
+                 std::function<void (juce::Component&)> afterOpen = {}; int frames = 50; };
     StSatProcessor& p;
     juce::File dir;
     std::vector<Job> jobs;
@@ -78,7 +78,7 @@ struct Snapshotter : juce::Timer
 
         if (! opened && ticks > 6 && jobs[index].afterOpen) { jobs[index].afterOpen (*ed); opened = true; }
 
-        if (++ticks > 50)
+        if (++ticks > jobs[index].frames)
         {
             auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 2.0f);
             auto file = dir.getChildFile (jobs[index].name + ".png");
@@ -187,6 +187,58 @@ static int runTests()
         gestureEditor->setSize (StSatEditor::designWidth, StSatEditor::designHeight);
         const int tried = st::testing::checkGestures (*gestureEditor, [] (bool ok, const juce::String& what) { if (! ok) check (false, what); });
         check (tried > 9, "gestures: " + juce::String (tried) + " knobs and values type on double-click and reset on Cmd-click");
+    }
+
+    // ---- The notch closes and opens the modulation section; the session remembers it; the display always reaches the footer
+    {
+        auto find = [] (juce::Component& root, auto* type) { using T = std::remove_pointer_t<decltype (type)>;
+            std::function<T* (juce::Component&)> rec = [&] (juce::Component& c) -> T*
+            {
+                if (auto* t = dynamic_cast<T*> (&c)) return t;
+                for (auto* ch : c.getChildren()) if (auto* t = rec (*ch)) return t;
+                return nullptr;
+            };
+            return rec (root); };
+        struct View { std::unique_ptr<juce::AudioProcessorEditor> ed; StSatEditor* sat; st::ModulationStrip* strip; stsat::FloatingBandPanel* panel;
+                      stsat::DrawerNotch* notch; stsat::MultibandDisplay* display; stsat::FooterBar* footer; };
+        auto open = [find] (StSatProcessor& q)
+        {
+            View v;
+            v.ed.reset (q.createEditor());
+            v.ed->setSize (StSatEditor::designWidth, StSatEditor::designHeight);
+            v.sat = dynamic_cast<StSatEditor*> (v.ed.get());
+            v.strip = find (*v.ed, (st::ModulationStrip*) nullptr);
+            v.panel = find (*v.ed, (stsat::FloatingBandPanel*) nullptr);
+            v.notch = find (*v.ed, (stsat::DrawerNotch*) nullptr);
+            v.display = find (*v.ed, (stsat::MultibandDisplay*) nullptr);
+            v.footer = find (*v.ed, (stsat::FooterBar*) nullptr);
+            return v;
+        };
+        p.uiState.removeProperty ("modulationOpen", nullptr);
+        auto v = open (p);
+        check (v.sat->isModulationOpen() && v.strip->isVisible() && v.panel->getY() == StSatEditor::panelYOpen, "modulation section open by default");
+        check (! p.uiState.hasProperty ("modulationOpen"), "opening the window does not write the section's state");
+        check (v.display->getBottom() == v.footer->getY() && v.display->getBottom() > v.strip->getY() + 100, "the display runs behind the modulation tiles");
+        v.strip->showPopover (0);
+        v.notch->onClick();
+        st::pumpMessages (1.5);
+        check (! v.sat->isModulationOpen() && ! v.strip->isVisible() && v.strip->getPopover() == nullptr, "the notch closes the section and its popover");
+        check (v.panel->getY() == StSatEditor::panelYClosed && v.panel->getBottom() < v.notch->getY(), "the band panel moves down, clear of the notch");
+        juce::MemoryBlock saved;
+        p.getStateInformation (saved);
+        {
+            StSatProcessor q;
+            q.setStateInformation (saved.getData(), (int) saved.getSize());
+            st::pumpMessages (0.02);
+            auto w = open (q);
+            check (! w.sat->isModulationOpen() && ! w.strip->isVisible() && w.panel->getY() == StSatEditor::panelYClosed, "a closed section stays closed in the session");
+        }
+        v.notch->onClick();
+        st::pumpMessages (1.5);
+        check (v.strip->isVisible() && juce::exactlyEqual (v.strip->getAlpha(), 1.0f) && v.strip->getY() == StSatEditor::modStripY
+               && v.panel->getY() == StSatEditor::panelYOpen, "the notch opens the section again");
+        v.ed.reset();
+        p.uiState.removeProperty ("modulationOpen", nullptr);
     }
 
     // ---- Multiview: ST Sat's own module, editable; a second instance on the same track joins the row
@@ -331,6 +383,31 @@ struct SnapshotApp : juce::JUCEApplicationBase
             if (auto* strip = dynamic_cast<st::ModulationStrip*> (find (ed, [] (juce::Component& c) { return dynamic_cast<st::ModulationStrip*> (&c) != nullptr; })))
                 strip->showPopover (0);
         } });
+
+        // the modulation section: closed, on its way, with every tile and band
+        auto modulated = [&p, load]
+        {
+            load ("Up & Down Multiband");
+            p.modMatrix.addRouting (st::mod::SourceId::lfo (0), stsat::ids::band (0, "drive"), 0.3f);
+            p.uiState.setProperty ("selectedBand", 0, nullptr);
+            p.uiState.setProperty ("modulationOpen", true, nullptr);
+        };
+        auto toggle = [] (juce::Component& ed) { auto& e = dynamic_cast<StSatEditor&> (ed); e.setModulationOpen (! e.isModulationOpen()); };
+        snap->jobs.push_back ({ modulated, "08_modulation_closing", 1.0f, toggle, 11 });
+        snap->jobs.push_back ({ modulated, "09_modulation_closed", 1.0f, toggle });
+        snap->jobs.push_back ({ {}, "10_modulation_closed_space", 1.0f, [find] (juce::Component& ed)
+        {
+            if (auto* panel = dynamic_cast<stsat::FloatingBandPanel*> (find (ed, [] (juce::Component& c) { return dynamic_cast<stsat::FloatingBandPanel*> (&c) != nullptr; })))
+                if (panel->onSpaceDetail) panel->onSpaceDetail();
+        } });
+        snap->jobs.push_back ({ {}, "11_modulation_closed_small", 0.75f });
+        snap->jobs.push_back ({ [&p, modulated]
+        {
+            modulated();
+            p.presets.loadPreset (0);
+            while (p.getNumBands() < stsat::kMaxBands) p.addBand (60.0f * std::pow (3.0f, (float) p.getNumBands()));
+            for (int i = 0; i < p.modMatrix.getNumSources(); ++i) p.modMatrix.setSourceShown (p.modMatrix.getSourceId (i), true);
+        }, "12_modulation_all_tiles" });
         snap->startTimerHz (60);
     }
 };
