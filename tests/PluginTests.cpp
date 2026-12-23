@@ -13,6 +13,17 @@ void check (bool ok, const juce::String& what)
     if (! ok) { ++failures; std::cout << "FAIL: " << what << "\n"; }
 }
 
+/** The first component of type T in root or below it. A plain function on purpose: written as a recursive lambda inside a
+    generic one, it crashed the Windows compiler (C1001) now and then. */
+template <typename T>
+T* findChild (juce::Component& root)
+{
+    if (auto* t = dynamic_cast<T*> (&root)) return t;
+    for (auto* child : root.getChildren())
+        if (auto* t = findChild<T> (*child)) return t;
+    return nullptr;
+}
+
 void setParam (juce::AudioProcessor& p, const juce::String& id, float plain)
 {
     auto* sp = dynamic_cast<StSatProcessor*> (&p);
@@ -202,27 +213,19 @@ static int runTests()
 
     // ---- The notch closes and opens the modulation section; the session remembers it; the display always reaches the footer
     {
-        auto find = [] (juce::Component& root, auto* type) { using T = std::remove_pointer_t<decltype (type)>;
-            std::function<T* (juce::Component&)> rec = [&] (juce::Component& c) -> T*
-            {
-                if (auto* t = dynamic_cast<T*> (&c)) return t;
-                for (auto* ch : c.getChildren()) if (auto* t = rec (*ch)) return t;
-                return nullptr;
-            };
-            return rec (root); };
         struct View { std::unique_ptr<juce::AudioProcessorEditor> ed; StSatEditor* sat; st::ModulationStrip* strip; stsat::FloatingBandPanel* panel;
                       stsat::DrawerNotch* notch; stsat::MultibandDisplay* display; stsat::FooterBar* footer; };
-        auto open = [find] (StSatProcessor& q)
+        auto open = [] (StSatProcessor& q)
         {
             View v;
             v.ed.reset (q.createEditor());
             v.ed->setSize (StSatEditor::designWidth, StSatEditor::designHeight);
             v.sat = dynamic_cast<StSatEditor*> (v.ed.get());
-            v.strip = find (*v.ed, (st::ModulationStrip*) nullptr);
-            v.panel = find (*v.ed, (stsat::FloatingBandPanel*) nullptr);
-            v.notch = find (*v.ed, (stsat::DrawerNotch*) nullptr);
-            v.display = find (*v.ed, (stsat::MultibandDisplay*) nullptr);
-            v.footer = find (*v.ed, (stsat::FooterBar*) nullptr);
+            v.strip = findChild<st::ModulationStrip> (*v.ed);
+            v.panel = findChild<stsat::FloatingBandPanel> (*v.ed);
+            v.notch = findChild<stsat::DrawerNotch> (*v.ed);
+            v.display = findChild<stsat::MultibandDisplay> (*v.ed);
+            v.footer = findChild<stsat::FooterBar> (*v.ed);
             return v;
         };
         p.uiState.removeProperty ("modulationOpen", nullptr);
@@ -387,20 +390,9 @@ struct SnapshotApp : juce::JUCEApplicationBase
         }, "03_updown_mod" });
         snap->jobs.push_back ({ [&p] { p.uiState.setProperty ("dynExpanded", false, nullptr); }, "04_small_scale", 0.75f });
 
-        auto find = [] (juce::Component& root, auto pred) -> juce::Component*
+        snap->jobs.push_back ({ [&p] { p.presets.loadPreset (0); }, "05_dynamics_popover", 1.0f, [] (juce::Component& ed)
         {
-            std::function<juce::Component* (juce::Component&)> rec = [&] (juce::Component& c) -> juce::Component*
-            {
-                if (pred (c)) return &c;
-                for (auto* ch : c.getChildren()) if (auto* r = rec (*ch)) return r;
-                return nullptr;
-            };
-            return rec (root);
-        };
-
-        snap->jobs.push_back ({ [&p] { p.presets.loadPreset (0); }, "05_dynamics_popover", 1.0f, [find] (juce::Component& ed)
-        {
-            if (auto* panel = dynamic_cast<stsat::FloatingBandPanel*> (find (ed, [] (juce::Component& c) { return dynamic_cast<stsat::FloatingBandPanel*> (&c) != nullptr; })))
+            if (auto* panel = findChild<stsat::FloatingBandPanel> (ed))
                 if (panel->onDynamicsDetail) panel->onDynamicsDetail();
         } });
 
@@ -413,9 +405,9 @@ struct SnapshotApp : juce::JUCEApplicationBase
             set ("space_decay", 3.2f);
             set ("space_duck", 60.0f);
             set ("space_comp", 30.0f);
-        }, "07_space_popover", 1.0f, [find] (juce::Component& ed)
+        }, "07_space_popover", 1.0f, [] (juce::Component& ed)
         {
-            if (auto* panel = dynamic_cast<stsat::FloatingBandPanel*> (find (ed, [] (juce::Component& c) { return dynamic_cast<stsat::FloatingBandPanel*> (&c) != nullptr; })))
+            if (auto* panel = findChild<stsat::FloatingBandPanel> (ed))
                 if (panel->onSpaceDetail) panel->onSpaceDetail();
         } });
 
@@ -423,9 +415,9 @@ struct SnapshotApp : juce::JUCEApplicationBase
         {
             auto& s = p.param (p.modMatrix.getParamId (st::mod::SourceId::lfo (0), st::mod::ids::sync));
             s.setValueNotifyingHost (1.0f);
-        }, "06_lfo_popover_synced", 1.0f, [find] (juce::Component& ed)
+        }, "06_lfo_popover_synced", 1.0f, [] (juce::Component& ed)
         {
-            if (auto* strip = dynamic_cast<st::ModulationStrip*> (find (ed, [] (juce::Component& c) { return dynamic_cast<st::ModulationStrip*> (&c) != nullptr; })))
+            if (auto* strip = findChild<st::ModulationStrip> (ed))
                 strip->showPopover (0);
         } });
 
@@ -440,9 +432,9 @@ struct SnapshotApp : juce::JUCEApplicationBase
         auto toggle = [] (juce::Component& ed) { auto& e = dynamic_cast<StSatEditor&> (ed); e.setModulationOpen (! e.isModulationOpen()); };
         snap->jobs.push_back ({ modulated, "08_modulation_closing", 1.0f, toggle, 11 });
         snap->jobs.push_back ({ modulated, "09_modulation_closed", 1.0f, toggle });
-        snap->jobs.push_back ({ {}, "10_modulation_closed_space", 1.0f, [find] (juce::Component& ed)
+        snap->jobs.push_back ({ {}, "10_modulation_closed_space", 1.0f, [] (juce::Component& ed)
         {
-            if (auto* panel = dynamic_cast<stsat::FloatingBandPanel*> (find (ed, [] (juce::Component& c) { return dynamic_cast<stsat::FloatingBandPanel*> (&c) != nullptr; })))
+            if (auto* panel = findChild<stsat::FloatingBandPanel> (ed))
                 if (panel->onSpaceDetail) panel->onSpaceDetail();
         } });
         snap->jobs.push_back ({ {}, "11_modulation_closed_small", 0.75f });
