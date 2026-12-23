@@ -59,6 +59,9 @@ public:
     };
     DisplayTaps displayTaps;
 
+    /** Editors on screen. While there are any, the modulation sources run even if nothing is routed, so their tiles move. */
+    std::atomic<int> openEditors { 0 };
+
     /** Applies a pending oversampling change now (normally done asynchronously on the message thread). */
     void applyQualityChange();
 
@@ -93,6 +96,7 @@ private:
     float value (const MRef&) const noexcept;
     void bind (MRef&, const juce::String& id);
     void updateEngineSettings (bool modActive, bool tapping) noexcept;
+    void runModulation (const juce::AudioBuffer<float>& chunk, int channels, int numSamples) noexcept;
     void pushTap (std::array<st::AnalyzerSource, 2>&, const juce::AudioBuffer<float>&, int channels, int numSamples) noexcept;
 
     void copyBand (int from, int to);

@@ -51,11 +51,13 @@ StSatEditor::StSatEditor (StSatProcessor& p)
     modTrails = std::make_unique<st::ModulationTrails> (proc.modMatrix, *modStrip, getContent());
     header.toFront (false);
     proc.param (ids::numBands).addListener (this);
+    ++proc.openEditors;
     relayout();
 }
 
 StSatEditor::~StSatEditor()
 {
+    --proc.openEditors;
     proc.param (ids::numBands).removeListener (this);
     cancelPendingUpdate();
     modTrails.reset();
