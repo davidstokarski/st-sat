@@ -54,18 +54,7 @@ FloatingBandPanel::FloatingBandPanel (StSatProcessor& p, int b) : proc (p), band
 
     style = std::make_unique<st::Dropdown> (P ("style"), um);
     style->setAccent (colour);
-    style->buildMenu = [] (int current)
-    {
-        juce::PopupMenu menu;
-        for (auto& cat : getStyleCategories())
-        {
-            menu.addSectionHeader (cat);
-            for (int i = 0; i < getNumStyles(); ++i)
-                if (juce::String (getStyleInfo (i).category) == cat)
-                    menu.addItem (juce::PopupMenu::Item (getStyleInfo (i).name).setID (i + 1).setTicked (i == current));
-        }
-        return menu;
-    };
+    style->buildMenu = [] (int current) { return buildStyleMenu (current); };
     style->setTooltip ("Distortion style (mouse wheel to step)");
     style->setGlyph ([] (juce::Graphics& g, juce::Rectangle<float> r, juce::Colour c)
     {

@@ -16,6 +16,7 @@ namespace ids
     inline const juce::String outputGain = "out_gain";
     inline const juce::String mix        = "mix";
     inline const juce::String numBands   = "num_bands";
+    inline const juce::String bypass     = "bypass";        // everything (since 0.3.3): the dry sound, latency kept
     inline const juce::String slope      = "xover_slope";
     inline const juce::String quality    = "quality";
     inline const juce::String autoGain   = "auto_gain";

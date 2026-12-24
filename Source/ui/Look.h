@@ -12,3 +12,9 @@ void applyTheme();
 juce::Colour bandColour (int band) noexcept;
 
 } // namespace stsat::look
+
+namespace stsat
+{
+/** The saturation styles by category (item ids: style + 1), the current one ticked. */
+juce::PopupMenu buildStyleMenu (int currentStyle);
+}

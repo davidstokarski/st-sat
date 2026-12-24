@@ -131,6 +131,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout (const
     // -------------------------------------------------------------- modulation
     st::mod::ModMatrix::addParameters (layout, modConfig);
 
+    // (last, so that everything released before keeps its place in the host's list)
+    layout.add (makeBool (ids::bypass, "Bypass", false));
+
     return layout;
 }
 

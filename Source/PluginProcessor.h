@@ -20,6 +20,8 @@ public:
     /** ST Sat's module in the multiview (st::MultiView). */
     std::unique_ptr<juce::Component> createStripView() override;
     int getStripWidth (int height) const override;
+    st::InstanceRegistry::Card getCard() const override;
+    juce::RangedAudioParameter* getCardBypass() const override { return apvts.getParameter (stsat::ids::bypass); }
     double getTailLengthSeconds() const override { return 0.05; }
 
     //==============================================================================
@@ -72,7 +74,7 @@ private:
     struct MRef : st::params::Ref { int target = -1; };
 
     // Cached parameters
-    MRef inGain, outGain, mix, outPan, numBands, slope, quality, autoGain;
+    MRef inGain, outGain, mix, outPan, numBands, slope, quality, autoGain, bypassAll;
     std::array<MRef, stsat::kMaxCrossovers> crossovers;
 
     struct BandRefs

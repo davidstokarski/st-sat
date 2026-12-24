@@ -1,4 +1,5 @@
 // Whole-plugin smoke / stress tests and editor snapshots.
+#include <st_shell/testing/st_cards.h>
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "ui/Strip.h"
@@ -330,7 +331,9 @@ static int runTests()
         check (mv != nullptr && mv->getNumModules() == n && mv->getNumRows() == n - 1,
                "multiview: both Drums instances share one row (" + juce::String (mv->getNumRows()) + " rows, " + juce::String (mv->getNumModules()) + " modules)");
         auto* strip = dynamic_cast<stsat::SatStrip*> (mv->getModuleComponent (second->getInstanceUid()));
-        check (strip != nullptr && strip->getNumKnobs() == second->getNumBands() + 2, "ST Sat module: a drive per band + mix + out");
+        if (strip != nullptr) mv->openCard (second->getInstanceUid(), false);
+        check (strip != nullptr && strip->getNumKnobs() == 6, "ST Sat's card opens with six knobs");
+        if (strip != nullptr) st::testing::checkCard (*second, [] (bool ok, const juce::String& what) { check (ok, what); });
         if (strip != nullptr)
         {
             auto* k = strip->getKnob (0);

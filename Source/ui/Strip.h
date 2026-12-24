@@ -4,31 +4,38 @@
 namespace stsat
 {
 
-/** ST Sat's module in the multiview (st::MultiView, via StSatProcessor::createStripView): a drive knob per band
-    (band colour, labelled with the band's style), Mix and Out, over the output spectrum. Also shown by other
-    ST plug-ins' multiviews, rendered off screen, so it uses only knobs (no text entry or menus). */
-class SatStrip : public juce::Component, private juce::Timer
+/** ST Sat's card in the multiview (st::MultiView via StSatProcessor::createStripView). Small: a bar per band, as high as its
+    drive. Otherwise the output spectrum in the bands' colours with the drive as a line over it; in the open card a band's
+    pill moves its drive and brings its knobs, the crossovers can be dragged and the chip opens the style menu. */
+class SatStrip : public st::CardView
 {
 public:
     explicit SatStrip (StSatProcessor&);
-    ~SatStrip() override;
-
-    /** Width for a module of this height with `numBands` bands. */
-    static int widthFor (int height, int numBands);
-    int getNumKnobs() const noexcept { return (int) knobs.size(); }
-    st::Knob* getKnob (int i) noexcept { return juce::isPositiveAndBelow (i, (int) knobs.size()) ? knobs[(size_t) i].get() : nullptr; }
-
-    void paint (juce::Graphics&) override;
-    void resized() override;
+    int getSelectedBand() const noexcept { return selected; }
 
 private:
     StSatProcessor& proc;
-    std::vector<std::unique_ptr<st::Knob>> knobs;   // band drives, then mix, out
-    std::unique_ptr<st::SpectrumAnalyzer> spectrum;
-    int bands = 0;
+    st::card::Spectrum spectrum;
+    struct State
+    {
+        int bands = 0;
+        std::array<float, kMaxBands> drive {};
+        std::array<int, kMaxBands> style {};
+        std::array<bool, kMaxBands> on {};
+        std::array<float, kMaxCrossovers> crossover {};
+        bool operator== (const State&) const = default;
+    } state;
+    int selected = 0;
 
-    void rebuild();
-    void timerCallback() override;
+    State readState() const;
+    float edge (int i) const;       // left edge of band i, 0..1 (i = the number of bands: 1)
+    static float yOf (float drive, juce::Rectangle<float> r) { return r.getY() + r.getHeight() * (0.66f - 0.46f * drive / 48.0f); }
+    void showStyleMenu();
+    void paintPicture (juce::Graphics&, juce::Rectangle<float>, Mode) override;
+    bool advance (double dt) override;
+    Heading getHeading() const override;
+    std::vector<Handle> getHandles (juce::Rectangle<float>) const override;
+    std::vector<KnobSpec> getKnobs() const override;
 };
 
 } // namespace stsat

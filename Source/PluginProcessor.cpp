@@ -29,6 +29,9 @@ StSatProcessor::StSatProcessor()
     bind (slope, ids::slope);
     bind (quality, ids::quality);
     bind (autoGain, ids::autoGain);
+    bind (bypassAll, ids::bypass);
+    presets.keepParameters = { ids::bypass };
+    ab.keepParameters = { ids::bypass };
     for (int i = 0; i < kMaxCrossovers; ++i)
         bind (crossovers[(size_t) i], ids::crossover (i));
 
@@ -159,6 +162,7 @@ void StSatProcessor::updateEngineSettings (bool modActive, bool tapping) noexcep
     g.outputGainDb = readVal (outGain);
     g.mix = readVal (mix) * 0.01f;
     g.outputPan = readVal (outPan) * 0.01f;
+    if (bypassAll.getBool()) g.inputGainDb = g.outputGainDb = g.mix = g.outputPan = 0.0f;   // the delayed dry signal alone
     for (int i = 0; i < kMaxCrossovers; ++i)
         g.crossovers[(size_t) i] = readVal (crossovers[(size_t) i]);
     engine.setGlobal (g);
@@ -487,7 +491,14 @@ std::unique_ptr<juce::Component> StSatProcessor::createStripView()
 
 int StSatProcessor::getStripWidth (int height) const
 {
-    return stsat::SatStrip::widthFor (height, juce::jlimit (1, stsat::kMaxBands, numBands.getInt()));
+    return st::CardView::widthFor (height, 1.2f, 6);
+}
+
+st::InstanceRegistry::Card StSatProcessor::getCard() const
+{
+    juce::StringArray styles;
+    for (int b = 0; b < juce::jlimit (1, kMaxBands, numBands.getInt()); ++b) styles.addIfNotAlreadyThere (getStyleInfo (bandRefs[(size_t) b].style.getInt()).name);
+    return { "Sat", "M2 14.5C8 14.5 6.5 3.5 16 3.5M2 9H4M14 9H16", "saturation " + styles.joinIntoString (" ") };
 }
 
 juce::AudioProcessorEditor* StSatProcessor::createEditor()

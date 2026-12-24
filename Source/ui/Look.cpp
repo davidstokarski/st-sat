@@ -1,4 +1,5 @@
 #include "Look.h"
+#include "../dsp/Saturation.h"
 
 namespace stsat::look
 {
@@ -44,3 +45,21 @@ juce::Colour bandColour (int band) noexcept
 }
 
 } // namespace stsat::look
+
+namespace stsat
+{
+
+juce::PopupMenu buildStyleMenu (int currentStyle)
+{
+    juce::PopupMenu menu;
+    for (auto& category : getStyleCategories())
+    {
+        menu.addSectionHeader (category);
+        for (int i = 0; i < getNumStyles(); ++i)
+            if (juce::String (getStyleInfo (i).category) == category)
+                menu.addItem (juce::PopupMenu::Item (getStyleInfo (i).name).setID (i + 1).setTicked (i == currentStyle));
+    }
+    return menu;
+}
+
+} // namespace stsat
