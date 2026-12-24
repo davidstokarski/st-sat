@@ -347,7 +347,9 @@ void testParameters (const Released& rel)
         for (auto& [percent, t] : r.text)
         {
             text.add (q->getText ((float) percent * 0.01f, 200) == t, r.id + " at " + juce::String (percent) + "%: " + q->getText ((float) percent * 0.01f, 200) + ", was " + t);
-            typed.isNear (q->getValueForText (t), r.typed.at (percent), kValueTolerance, r.id + " \"" + t + "\"");
+            // the one difference that is meant: the released plug-in ignored the side of the drive spread ("12.0 dB L" went right)
+            const bool left = r.id.endsWith ("drive_spread") && t.endsWith (" L");
+            typed.isNear (q->getValueForText (t), left ? (double) q->convertTo0to1 (-t.getFloatValue()) : r.typed.at (percent), kValueTolerance, r.id + " \"" + t + "\"");
         }
         if (r.steps > 0)
         {

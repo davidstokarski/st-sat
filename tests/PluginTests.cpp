@@ -195,6 +195,20 @@ static int runTests()
                && std::abs (typed (stsat::ids::band (0, "space_decay"), "2,5 s") - 2.5f) < 0.01f
                && std::abs (typed (stsat::ids::band (0, "space_decay"), "1,200 ms") - 1.2f) < 0.01f
                && std::abs (typed (stsat::ids::band (0, "space_decay"), "350 ms") - 0.35f) < 0.01f, "typed values take a decimal comma");
+
+        // the drive spread is shown with its side, so that is what can be typed, too
+        const auto spread = stsat::ids::band (0, "drive_spread");
+        bool sides = true;
+        for (auto [text, value] : { std::pair { "3.5 dB L", -3.5f }, { "3,5 dB L", -3.5f }, { "3.5l", -3.5f }, { "L 3.5", -3.5f }, { "3.5 left", -3.5f }, { "-3.5 dB L", -3.5f },
+                                    { "3.5 dB R", 3.5f }, { "3.5 right", 3.5f }, { "R3.5", 3.5f }, { "3.5", 3.5f }, { "3.5 dB", 3.5f }, { "-3.5", -3.5f }, { "-3.5 dB", -3.5f },
+                                    { "Centre", 0.0f }, { "0", 0.0f } })
+            if (std::abs (typed (spread, text) - value) > 0.01f) { sides = false; std::cout << "  \"" << text << "\" gives " << typed (spread, text) << "\n"; }
+        for (float v = -24.0f; v <= 24.0f; v += 0.5f)
+        {
+            const auto shown = p2.param (spread).getText (p2.param (spread).convertTo0to1 (v), 64);
+            if (std::abs (typed (spread, shown.toRawUTF8()) - v) > 0.06f) { sides = false; std::cout << "  \"" << shown << "\" gives " << typed (spread, shown.toRawUTF8()) << "\n"; }
+        }
+        check (sides, "the drive spread reads its side, and every text it shows");
     }
 
     // ---- CPU estimate: 6 bands, 4x, heavy styles

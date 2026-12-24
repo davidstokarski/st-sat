@@ -80,7 +80,13 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout (const
                                             if (std::abs (v) < 0.05f) return juce::String ("Centre");
                                             return juce::String (std::abs (v), 1) + " dB " + (v < 0.0f ? "L" : "R");
                                         })
-                                        .withValueFromStringFunction ([] (const juce::String& s) { return plainNumbers (s).retainCharacters ("-+.0123456789").getFloatValue(); })));
+                                        .withValueFromStringFunction ([] (const juce::String& s)
+                                        {
+                                            // the side letter decides ("3.5 dB L", "L 3.5", "2 right"); without one, the sign does
+                                            const float v = plainNumbers (s).retainCharacters ("-+.0123456789").getFloatValue();
+                                            const auto side = s.toLowerCase().replace ("db", "").retainCharacters ("abcdefghijklmnopqrstuvwxyz");
+                                            return side.startsWithChar ('l') ? -std::abs (v) : side.startsWithChar ('r') ? std::abs (v) : v;
+                                        })));
         group->addChild (makeFloat (id ("dyn"), n + "Dynamics", linear (-100.0f, 100.0f, 0.01f), 0.0f, percentAttributes (true)));
         group->addChild (makeFloat (id ("dyn_up_thresh"), n + "Upward Threshold", linear (-72.0f, 0.0f, 0.01f), -36.0f, dbAttributes()));
         group->addChild (makeFloat (id ("dyn_up_ratio"), n + "Upward Ratio", skewed (1.0f, 20.0f, 3.0f, 0.01f), 3.0f, ratioAttributes()));
