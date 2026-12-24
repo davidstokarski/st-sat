@@ -15,11 +15,13 @@ Built on [st-shell](https://github.com/davidstokarski/st-shell).
 On macOS the zip contains `ST Sat.vst3` and `ST Sat.component`:
 
 1. Copy `ST Sat.vst3` to `~/Library/Audio/Plug-Ins/VST3/`
-2. Copy `ST Sat.component` to `~/Library/Audio/Plug-Ins/Components/`
+2. Copy `ST Sat.component` to `~/Library/Audio/Plug-Ins/Components/`.
+   The same folders in `/Library`, for every user of the Mac, work too.
 3. The builds are ad-hoc signed (not notarised). If macOS blocks them, run once:
    ```bash
-   xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/"ST Sat.vst3" ~/Library/Audio/Plug-Ins/Components/"ST Sat.component"
+   sudo find /Library/Audio/Plug-Ins ~/Library/Audio/Plug-Ins -name "ST Sat.*" -exec xattr -dr com.apple.quarantine {} +
    ```
+   It asks for your Mac password, which stays invisible while you type.
 4. Restart your DAW.
 
 On Windows (64-bit, VST3), extract the zip and run `Install.cmd`, or copy `ST Sat.vst3` to
