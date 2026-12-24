@@ -80,7 +80,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout (const
                                             if (std::abs (v) < 0.05f) return juce::String ("Centre");
                                             return juce::String (std::abs (v), 1) + " dB " + (v < 0.0f ? "L" : "R");
                                         })
-                                        .withValueFromStringFunction ([] (const juce::String& s) { return s.retainCharacters ("-+.0123456789").getFloatValue(); })));
+                                        .withValueFromStringFunction ([] (const juce::String& s) { return plainNumbers (s).retainCharacters ("-+.0123456789").getFloatValue(); })));
         group->addChild (makeFloat (id ("dyn"), n + "Dynamics", linear (-100.0f, 100.0f, 0.01f), 0.0f, percentAttributes (true)));
         group->addChild (makeFloat (id ("dyn_up_thresh"), n + "Upward Threshold", linear (-72.0f, 0.0f, 0.01f), -36.0f, dbAttributes()));
         group->addChild (makeFloat (id ("dyn_up_ratio"), n + "Upward Ratio", skewed (1.0f, 20.0f, 3.0f, 0.01f), 3.0f, ratioAttributes()));
@@ -106,7 +106,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout (const
         group->addChild (makeFloat (id ("space_decay"), n + "Space Decay", skewed (0.1f, 20.0f, 2.0f, 0.01f), 2.0f,
                                     juce::AudioParameterFloatAttributes()
                                         .withStringFromValueFunction ([] (float v, int) { return v < 1.0f ? juce::String (juce::roundToInt (v * 1000.0f)) + " ms" : juce::String (v, 2) + " s"; })
-                                        .withValueFromStringFunction ([] (const juce::String& s) { auto t = s.toLowerCase(); float v = t.retainCharacters (".0123456789").getFloatValue(); return t.contains ("ms") ? v * 0.001f : v; })));
+                                        .withValueFromStringFunction ([] (const juce::String& s) { const bool ms = s.containsIgnoreCase ("ms"); const float v = plainNumbers (s, ms ? LoneComma::group : LoneComma::decimal).retainCharacters (".0123456789").getFloatValue(); return ms ? v * 0.001f : v; })));
         group->addChild (makeFloat (id ("space_size"), n + "Space Size", linear (0.0f, 100.0f, 0.01f), 50.0f, percentAttributes()));
         group->addChild (makeFloat (id ("space_predelay"), n + "Space Pre-delay", skewed (0.0f, 250.0f, 40.0f, 0.1f), 12.0f, msAttributes()));
         group->addChild (makeFloat (id ("space_tone"), n + "Space Tone", linear (-100.0f, 100.0f, 0.01f), 0.0f, percentAttributes (true)));

@@ -188,6 +188,15 @@ static int runTests()
     check (std::abs (p2.apvts.getRawParameterValue (stsat::ids::band (0, "drive"))->load() - 33.0f) < 0.05f, "state round trip drive");
     check (p2.modMatrix.getNumRoutings() == 1, "state round trip routing");
 
+    {
+        // also in the texts that only this plug-in reads
+        auto typed = [&] (const juce::String& id, const char* text) { auto& prm = p2.param (id); return prm.convertFrom0to1 (prm.getValueForText (text)); };
+        check (std::abs (typed (stsat::ids::band (0, "drive_spread"), "-3,5") + 3.5f) < 0.01f
+               && std::abs (typed (stsat::ids::band (0, "space_decay"), "2,5 s") - 2.5f) < 0.01f
+               && std::abs (typed (stsat::ids::band (0, "space_decay"), "1,200 ms") - 1.2f) < 0.01f
+               && std::abs (typed (stsat::ids::band (0, "space_decay"), "350 ms") - 0.35f) < 0.01f, "typed values take a decimal comma");
+    }
+
     // ---- CPU estimate: 6 bands, 4x, heavy styles
     {
         p.prepareToPlay (48000.0, 512);
