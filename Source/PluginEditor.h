@@ -17,6 +17,7 @@ private:
     StSatProcessor& proc;
 
     stsat::MultibandDisplay display;
+    st::BypassNote bypassNote;
     st::FrostPane glass;                       // the pane the band controls lie on
     juce::Image windowBackdrop;                // the display's backdrop over the whole window, at the window's pixel scale
     float windowBackdropScale = 0.0f;

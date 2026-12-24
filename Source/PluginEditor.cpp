@@ -6,6 +6,7 @@ StSatEditor::StSatEditor (StSatProcessor& p)
     : EditorBase (p, designWidth, designHeight),
       proc (p),
       display (p),
+      bypassNote (p),
       glass (display, [this] (juce::Graphics& g, juce::Rectangle<int>) { paintBackground (g, { 0, 0, designWidth, designHeight }); }),
       footer (p)
 {
@@ -46,6 +47,8 @@ StSatEditor::StSatEditor (StSatProcessor& p)
     modStrip->toBehind (&glass);   // the band panel and the footer slide over the tiles
     notch.onClick = [this] { setModulationOpen (! isModulationOpen()); };
     getContent().addAndMakeVisible (notch);
+    getContent().addChildComponent (bypassNote);
+    bypassNote.refresh();
     modBinder = std::make_unique<st::ModulationBinder> (proc.modMatrix, getContent());
     modBinder->attachStrip (modStrip.get());
     modTrails = std::make_unique<st::ModulationTrails> (proc.modMatrix, *modStrip, getContent());
@@ -303,6 +306,7 @@ void StSatEditor::layout (juce::Rectangle<int>)
     display.setBounds (all.withHeight (displayHeight));
     if (multiView != nullptr) multiView->setBounds (all);
     headerStrip.setBounds (all.withHeight (headerHeight));
+    bypassNote.setBounds (st::BypassNote::getBoundsIn (all));
     footer.setBounds (all.removeFromBottom (footerHeight));
     notch.setBounds ((designWidth - DrawerNotch::width) / 2, footer.getY() + 1 - DrawerNotch::height, DrawerNotch::width, DrawerNotch::height);
     placeModulation();
