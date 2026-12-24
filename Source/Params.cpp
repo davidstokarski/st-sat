@@ -131,8 +131,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout (const
     // -------------------------------------------------------------- modulation
     st::mod::ModMatrix::addParameters (layout, modConfig);
 
-    // (last, so that everything released before keeps its place in the host's list)
-    layout.add (makeBool (ids::bypass, "Bypass", false));
+    // last, and with a higher version hint: everything released before keeps its place in the host's list (Logic sorts by the hint)
+    layout.add (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { ids::bypass, 2 }, "Bypass", false));
 
     return layout;
 }
