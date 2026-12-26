@@ -259,6 +259,7 @@ void testKeptPictures (StSatProcessor& p)
         d.forgetPictures();
         const auto diff = compare (kept, picture(), 10);
         check (diff.count == 0, "kept pictures are up to date after: " + after + " (" + juce::String (diff.count) + " values differ, by up to " + juce::String (diff.most) + ", in " + diff.where.toString() + ")");
+        for (int i = 0; i < 3; ++i) picture();   // kept again before the next change: otherwise one that goes unnoticed would not show
     };
     auto ev = [&d] (juce::Point<float> pos)
     {
