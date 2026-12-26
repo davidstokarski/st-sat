@@ -270,7 +270,7 @@ void StSatEditor::paintBackground (juce::Graphics& g, juce::Rectangle<int> area)
     if (windowBackdrop.isNull() || std::abs (scale - windowBackdropScale) > 0.01f)
     {
         windowBackdropScale = scale;
-        windowBackdrop = juce::Image (juce::Image::RGB, juce::roundToInt (designWidth * scale), juce::roundToInt (designHeight * scale), false);
+        windowBackdrop = juce::Image (juce::Image::RGB, juce::roundToInt (designWidth * scale), juce::roundToInt (designHeight * scale), true);   // (its last row may be half covered)
         {
             juce::Graphics bg (windowBackdrop);
             bg.addTransform (juce::AffineTransform::scale (scale));
