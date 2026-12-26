@@ -95,3 +95,17 @@ version in `CMakeLists.txt` (bump `project(... VERSION x.y.z)` first for a new r
 ## Contributing
 
 See the shared [contributor notes](https://github.com/davidstokarski/st-shell/blob/main/CONTRIBUTING.md) in ST Shell. All PRs to `main` need approval from @davidstokarski.
+
+## License
+
+Copyright © 2026 David Stokarski. ST Sat is free software under the
+[GNU Affero General Public License, version 3](LICENSE) (`AGPL-3.0-only`), and so is every version published before the
+license was added. Use it, change it and share it: whoever gets a copy from you, changed or not, gets the same
+license and the source code. There is no warranty.
+
+The license does not cover the names "ST Sat" and "Stokarski Studios" or the ST logo (its section 7e). Pass on unchanged
+copies under them, but give a changed version a name and a logo of its own.
+
+Built on [ST Shell](https://github.com/davidstokarski/st-shell) and [JUCE](https://juce.com) (both AGPL-3.0). All licenses of
+parts by others:
+[THIRD-PARTY-LICENSES.txt](https://github.com/davidstokarski/st-shell/blob/main/resources/licenses/THIRD-PARTY-LICENSES.txt).
