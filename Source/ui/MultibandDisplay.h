@@ -31,11 +31,17 @@ public:
     juce::Range<float> getBandXRange (int band) const;
     std::function<void (double dt)> onFrame;
 
-    /** What lies behind the handles: backdrop, analyser and crossover lines (for a glass panel that blurs its background). */
-    void paintScene (juce::Graphics&);
+    /** What lies behind the handles: backdrop, analyser and crossover lines, for a glass panel that blurs them: the analyser is
+        drawn at a quarter of the resolution. */
+    void paintBehindGlass (juce::Graphics&);
     /** The graphite backdrop of the whole window. The display paints its own part of it and blends into whatever is below;
         an editor can fill its background with this so both match exactly. */
     static void paintBackdrop (juce::Graphics&, juce::Rectangle<float> window);
+
+    /** One frame of motion (the display's own clock calls it; public for tests). */
+    void advanceFrame (double dt) { frame (dt); }
+    /** Tests only: draw everything anew next time. */
+    void forgetPictures();
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -51,7 +57,7 @@ private:
     StSatProcessor& proc;
     HarmonicsAnalyzer spectrum;
     SpectrumRaster raster;
-    juce::Image backdrop;
+    juce::Image backdrop, backdropSmall;       // the second at a quarter of the size, for the glass
     float backdropScale = 0.0f;
     AnalyzerMode analyzerMode = AnalyzerMode::post;
     int selected = 0;
@@ -68,8 +74,15 @@ private:
     std::array<st::Animated, kMaxBands> handleY, hoverAmt, selectAmt;
     std::array<st::Animated, kMaxCrossovers> xoverHover, xoverPos;
     st::Animated hintAlpha;
-    double sinceRepaint = 0.0;
+    double sinceCheck = 0.0;
     int lastBandCount = -1;
+
+    /** Lines, grips, handles and their texts, kept while they stand still. */
+    st::StillPicture<uint32_t> overlay;
+    uint32_t overlayVersion = 0;
+    juce::String overlayState;                    // everything in it that isn't animated
+    juce::String describeOverlay() const;
+    void drawOverlay (juce::Graphics&);
     std::unique_ptr<st::FrameClock> clock;
 
     static constexpr float minHz = 20.0f, maxHz = 20000.0f;
@@ -92,8 +105,9 @@ private:
     float lineY (float x) const;
     juce::Colour handleColour (int b) const;
 
-    void drawBackdrop (juce::Graphics&);
-    void drawSpectrum (juce::Graphics&);
+    void drawBackdrop (juce::Graphics&, bool small);
+    void drawSpectrum (juce::Graphics&, bool small);
+    SpectrumRaster::Look spectrumLook() const;
     void drawCrossoverLines (juce::Graphics&);
     void drawLevelLine (juce::Graphics&);
     void drawGrips (juce::Graphics&);

@@ -5,6 +5,7 @@
 #include "ui/Strip.h"
 #include <st_shell/testing/st_test_app.h>
 #include <st_shell/testing/st_gestures.h>
+#include <st_shell/testing/st_load.h>
 
 namespace
 {
@@ -117,6 +118,7 @@ struct Snapshotter : juce::Timer
 }
 
 int runStateCompat (int& numChecks);   // StateCompat.cpp
+int runPictureTests (StSatProcessor&);   // PictureTests.cpp
 
 static int runTests()
 {
@@ -361,6 +363,9 @@ static int runTests()
         p.updateTrackProperties ({});
     }
 
+    // ---- What the display keeps and what it draws in pieces looks like drawing it all
+    failures += runPictureTests (p);
+
     // ---- Sessions, presets and automation of released versions
     {
         int checks = 0;
@@ -528,6 +533,13 @@ int runVideoRender (int argc, char** argv);   // VideoRender.cpp
 int main (int argc, char** argv)
 {
     juce::StringArray args (argv + 1, argc - 1);
+    if (args.contains ("--load"))
+    {
+        // processor time while it plays, as a DAW's meter shows it (options: st_load.h)
+        juce::ScopedJuceInitialiser_GUI gui;
+        StSatProcessor p;
+        return st::runLoadTool (p, args);
+    }
     if (args.contains ("--video"))
         return runVideoRender (argc, argv);
     if (args.contains ("--snapshot"))
@@ -535,6 +547,16 @@ int main (int argc, char** argv)
         snapshotDir = juce::File (args[args.indexOf ("--snapshot") + 1]);
         juce::JUCEApplicationBase::createInstance = &createSnapshotApp;
         return st::runTestApp (argc, argv);
+    }
+    if (args.contains ("--pictures"))
+    {
+        juce::ScopedJuceInitialiser_GUI gui;
+        StSatProcessor p;
+        p.setPlayConfigDetails (2, 2, 48000.0, 512);
+        p.prepareToPlay (48000.0, 512);
+        const int f = runPictureTests (p);
+        std::cout << (f == 0 ? "ALL PASSED" : juce::String (f) + " FAILURES") << "\n";
+        return f == 0 ? 0 : 1;
     }
     if (args.contains ("--state-compat"))
     {

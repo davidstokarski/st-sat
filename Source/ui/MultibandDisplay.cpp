@@ -18,6 +18,7 @@ MultibandDisplay::MultibandDisplay (StSatProcessor& p)
     : proc (p), spectrum (p)
 {
     setOpaque (false);
+    spectrum.setLowestShownDb (specMinDb);
     for (int i = 0; i < kMaxCrossovers; ++i)
         xoverPos[(size_t) i].snap (crossover (i));
     clock = std::make_unique<st::FrameClock> (*this, [this] (double dt) { frame (dt); });
@@ -32,7 +33,7 @@ void MultibandDisplay::setAnalyzerMode (AnalyzerMode m)
     spectrum.setWantsInput (m == AnalyzerMode::preAndPost);
     proc.preAnalyzer.setActive (false);    // the display reads its own taps; nothing else empties these FIFOs
     proc.postAnalyzer.setActive (false);
-    raster.markDirty();
+    raster.update (spectrum, spectrumLook());
     repaint();
 }
 
@@ -160,7 +161,7 @@ void MultibandDisplay::frame (double dt)
 {
     bool changed = false;
 
-    if (spectrum.update (dt)) { raster.markDirty(); changed = true; }
+    if (spectrum.update (dt)) repaint (raster.update (spectrum, spectrumLook()));
 
     for (int b = 0; b < kMaxBands; ++b)
     {
@@ -187,24 +188,55 @@ void MultibandDisplay::frame (double dt)
     hintAlpha.setTarget (numBands() == 1 && hover.target == Target::bandBody ? 1.0f : 0.0f);
     changed |= hintAlpha.tick (dt, 8.0f);
 
-    // Slow refresh for state that isn't animated (band count, styles, bypass, modulation dots).
-    sinceRepaint += dt;
+    // State that isn't animated (band count, styles, bypass, modulation dots) is looked at four times a second.
+    sinceCheck += dt;
     const int nb = numBands();
     if (nb != lastBandCount || drag.target != Target::none) { lastBandCount = nb; changed = true; }
 
     if (onFrame) onFrame (dt);
 
-    if (changed || sinceRepaint > 0.25)
+    if (sinceCheck > 0.25)
     {
-        sinceRepaint = 0.0;
-        repaint();
+        sinceCheck = 0.0;
+        const auto now = describeOverlay();
+        if (now != overlayState) { overlayState = now; changed = true; }
     }
+    if (changed) { ++overlayVersion; repaint(); }
+}
+
+void MultibandDisplay::forgetPictures()
+{
+    overlay.clear();
+    backdrop = backdropSmall = {};
+    raster.forget();
+}
+
+juce::String MultibandDisplay::describeOverlay() const
+{
+    juce::String s;
+    for (int b = 0; b < numBands(); ++b)
+        for (const char* id : { "bypass", "mute", "style" })
+            s << proc.apvts.getRawParameterValue (ids::band (b, id))->load() << ' ';
+    for (int i = 0; i < numBands() - 1; ++i) s << crossover (i) << ' ';
+    for (const auto& r : proc.modMatrix.getRoutings())
+    {
+        const int source = proc.modMatrix.getSourceIndex (r.source);
+        s << r.targetId.upToFirstOccurrenceOf ("_", false, false) << ' ' << source << ' ' << proc.modMatrix.getSourceColour (source).toString() << ' ';
+    }
+    return s;
 }
 
 //==============================================================================
 void MultibandDisplay::paint (juce::Graphics& g)
 {
-    paintScene (g);
+    drawBackdrop (g, false);
+    drawSpectrum (g, false);
+    overlay.draw (g, *this, getLocalBounds(), overlayVersion, [this] (juce::Graphics& p) { drawOverlay (p); });
+}
+
+void MultibandDisplay::drawOverlay (juce::Graphics& g)
+{
+    drawCrossoverLines (g);
     drawLevelLine (g);
     drawGrips (g);
     drawHandles (g);
@@ -220,10 +252,10 @@ void MultibandDisplay::paint (juce::Graphics& g)
     }
 }
 
-void MultibandDisplay::paintScene (juce::Graphics& g)
+void MultibandDisplay::paintBehindGlass (juce::Graphics& g)
 {
-    drawBackdrop (g);
-    drawSpectrum (g);
+    drawBackdrop (g, true);
+    drawSpectrum (g, true);
     drawCrossoverLines (g);
 }
 
@@ -238,13 +270,14 @@ void MultibandDisplay::paintBackdrop (juce::Graphics& g, juce::Rectangle<float> 
     g.fillRect (w);
 }
 
-void MultibandDisplay::drawBackdrop (juce::Graphics& g)
+void MultibandDisplay::drawBackdrop (juce::Graphics& g, bool small)
 {
     const float scale = juce::jmax (1.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
     const int w = juce::roundToInt (plot.getWidth() * scale), h = juce::roundToInt (plot.getHeight() * scale);
     if (backdrop.isNull() || backdrop.getWidth() != w || backdrop.getHeight() != h || std::abs (scale - backdropScale) > 0.01f)
     {
         backdropScale = scale;
+        backdropSmall = {};
         backdrop = juce::Image (juce::Image::ARGB, juce::jmax (1, w), juce::jmax (1, h), true);
         {
             juce::Graphics bg (backdrop);
@@ -267,19 +300,35 @@ void MultibandDisplay::drawBackdrop (juce::Graphics& g)
         }
     }
     g.setOpacity (1.0f);
-    g.drawImage (backdrop, plot, juce::RectanglePlacement::stretchToFit);
+    if (! small) { g.drawImage (backdrop, plot, juce::RectanglePlacement::stretchToFit); return; }
+
+    constexpr int down = 4;   // st::FrostPane's
+    if (backdropSmall.isNull())
+    {
+        backdropSmall = juce::Image (juce::Image::ARGB, getWidth() / down + 1, getHeight() / down + 1, true, juce::SoftwareImageType());
+        juce::Graphics sg (backdropSmall);
+        sg.addTransform (juce::AffineTransform::scale (1.0f / (float) down));
+        sg.drawImage (backdrop, plot, juce::RectanglePlacement::stretchToFit);
+    }
+    g.drawImageTransformed (backdropSmall, juce::AffineTransform::scale ((float) down));
 }
 
-void MultibandDisplay::drawSpectrum (juce::Graphics& g)
+SpectrumRaster::Look MultibandDisplay::spectrumLook() const
 {
-    if (analyzerMode == AnalyzerMode::off) return;
     const auto& t = st::Theme::get();
     SpectrumRaster::Look look;
     look.line = t.spectrum;
     look.body = t.spectrum.interpolatedWith (t.bg1, 0.4f);
     for (int b = 0; b < kMaxBands; ++b) look.bands[(size_t) b] = look::bandColour (b);
     look.input = analyzerMode == AnalyzerMode::preAndPost;
-    raster.draw (g, spectrum, look);
+    return look;
+}
+
+void MultibandDisplay::drawSpectrum (juce::Graphics& g, bool small)
+{
+    if (analyzerMode == AnalyzerMode::off) return;
+    if (small) raster.drawSmall (g, spectrum, spectrumLook());
+    else       raster.draw (g, spectrum, spectrumLook(), st::paint::onPixelGrid (g, *this, raster.getArea()));
 }
 
 void MultibandDisplay::drawCrossoverLines (juce::Graphics& g)

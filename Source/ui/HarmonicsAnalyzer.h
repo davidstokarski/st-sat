@@ -38,8 +38,11 @@ public:
     /** Also measure the plain input (for the Pre + Post view). */
     void setWantsInput (bool b);
 
-    /** Once per display frame. Returns true if anything changed. */
+    /** Once per display frame. Returns true if the picture changed: with silence, or with something that lies below what is
+        shown, it does not. */
     bool update (double elapsedSeconds);
+    /** The lowest level that is drawn; whatever happens below it is no change. */
+    void setLowestShownDb (float db) noexcept { lowestShownDb = db; }
     void clear();
 
     using Levels = std::array<float, numPoints>;
@@ -100,6 +103,11 @@ private:
     Levels output {}, clean {}, input {}, ratio {};
     Levels meanOut {}, meanAdded {}, slowClean {};
     std::array<std::array<float, kMaxBands>, numPoints> shares {}, regions {};
+    struct Point { float hz, tilt; };
+    std::array<Point, numPoints> points {};
+    std::vector<float> fitWeights;                        // per point: how much each neighbour within fitReach counts for its band's gain
+    std::array<float, kMaxBands + 1> regionsFor {};       // the crossovers and number of bands `regions` and `fitWeights` were made for
+    int fitReach = 0;
 
     void prepare (double newRate);
     void resetAverages();
@@ -109,8 +117,18 @@ private:
     void transform (const std::vector<Complex>& ring, std::vector<float>& left, std::vector<float>& right);
     void separate (float blend);
     void mapToPoints (double seconds);
+    void updateRegions();
     void updateShares();
     void ballistics (Levels& levels, const Levels& targets, double seconds) noexcept;
+
+    // What the display shows now, and whether there is anything to measure
+    float lowestShownDb = floorDb;
+    Levels shownOutput {}, shownClean {}, shownInput {};
+    std::array<std::array<float, kMaxBands>, numPoints> shownShares {};
+    double quietSeconds = 0.0;   // since the last sample that was not silence
+    bool resting = false;
+    bool analyse (double seconds);
+    bool movedVisibly() noexcept;
 };
 
 } // namespace stsat

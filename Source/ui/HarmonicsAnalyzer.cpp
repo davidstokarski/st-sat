@@ -19,6 +19,8 @@ namespace
     constexpr float kRiseTolerance = 1.6f;          // +2 dB: a style may tilt the sound a little without adding anything
     constexpr float kDarkDb = -96.0f;               // well below what the display shows
     constexpr float kMaxGapDb = 60.0f;
+    constexpr float kSilence = 1.0e-6f;             // -120 dB: far below what is shown, tilt included
+    constexpr double kRestAfter = 6.0;              // silence that long: every average above has run out
 
     float gainOf (float db) noexcept { return juce::Decibels::decibelsToGain (db, -100.0f); }
     float panLeft (float p) noexcept  { return p <= 0.0f ? 1.0f : std::cos (p * juce::MathConstants<float>::halfPi); }
@@ -29,6 +31,14 @@ HarmonicsAnalyzer::HarmonicsAnalyzer (StSatProcessor& p) : proc (p)
 {
     const float octave = pointForFrequency (200.0f) - pointForFrequency (100.0f);
     for (size_t d = 0; d < nearness.size(); ++d) nearness[d] = juce::jmax (0.0f, 1.0f - (float) d / (kGainOctaves * octave));
+    for (int i = 0; i < numPoints; ++i)
+    {
+        const float hz = frequencyForPoint ((float) i);
+        points[(size_t) i] = { hz, kTiltDbPerOct * std::log2 (hz / 1000.0f) };
+    }
+    fitReach = (int) (kGainOctaves * octave);
+    fitWeights.resize ((size_t) (numPoints * (2 * fitReach + 1)));
+    regionsFor.fill (-1.0f);
     clear();
 }
 HarmonicsAnalyzer::~HarmonicsAnalyzer() { setActive (false); }
@@ -220,6 +230,9 @@ void HarmonicsAnalyzer::processChunk (int n)
 
     const float* out[2] = { chunkOut.getReadPointer (0), chunkOut.getReadPointer (1) };
     const int wrap = fftSize - 1;
+    float peak = 0.0f;
+    for (int i = 0; i < n; ++i) peak = juce::jmax (peak, std::abs (in[0][i]), std::abs (in[1][i]), juce::jmax (std::abs (out[0][i]), std::abs (out[1][i])));
+    quietSeconds = peak > kSilence ? 0.0 : quietSeconds + (double) n / sampleRate;
     for (int i = 0; i < n; ++i)
     {
         const float m = path[pathMix].getNext(), gl = path[pathLeft].getNext(), gr = path[pathRight].getNext();
@@ -352,13 +365,46 @@ void HarmonicsAnalyzer::ballistics (Levels& levels, const Levels& targets, doubl
     }
 }
 
+void HarmonicsAnalyzer::updateRegions()
+{
+    const int nb = juce::jlimit (1, kMaxBands, proc.displayTaps.numBands.load());
+    std::array<float, kMaxBands + 1> now {};
+    now[(size_t) kMaxBands] = (float) nb;
+    for (int b = 0; b + 1 < nb; ++b) now[(size_t) b] = crossover.getCrossoverFrequency (b);
+    if (now == regionsFor) return;
+    regionsFor = now;
+
+    const float pointsPerOctave = pointForFrequency (200.0f) - pointForFrequency (100.0f);
+    for (int i = 0; i < numPoints; ++i)
+    {
+        auto& region = regions[(size_t) i];
+        float all = 0.0f;
+        for (int b = 0; b < kMaxBands; ++b)
+        {
+            const float lo = b == 0 ? -1.0e3f : (b < nb ? pointForFrequency (now[(size_t) b - 1]) : 0.0f);
+            const float hi = b >= nb - 1 ? (b < nb ? 1.0e6f : 0.0f) : pointForFrequency (now[(size_t) b]);
+            const float outside = juce::jmax (0.0f, lo - (float) i, (float) i - hi) / pointsPerOctave;
+            region[(size_t) b] = b < nb ? std::pow (10.0f, -3.0f * outside) : 0.0f;   // 30 dB per octave
+            all += region[(size_t) b];
+        }
+        for (auto& w : region) w /= all;
+    }
+    for (int i = 0; i < numPoints; ++i)
+        for (int j = juce::jmax (0, i - fitReach); j <= juce::jmin (numPoints - 1, i + fitReach); ++j)
+        {
+            float same = 0.0f;
+            for (size_t b = 0; b < (size_t) kMaxBands; ++b) same += regions[(size_t) i][b] * regions[(size_t) j][b];
+            fitWeights[(size_t) (i * (2 * fitReach + 1) + j - i + fitReach)] = same * nearness[(size_t) std::abs (i - j)];
+        }
+}
+
 void HarmonicsAnalyzer::updateShares()
 {
     // Which band is behind what is added at a frequency: the band it lies in, with a soft change-over at the crossovers.
     // A band that can't add anything (bypassed, muted, mix at zero) or that is silent hands over to its neighbours, whose harmonics reach into it.
     const auto& tap = proc.displayTaps;
     const int nb = juce::jlimit (1, kMaxBands, tap.numBands.load());
-    std::array<float, kMaxBands> weight {}, lo {}, hi {};
+    std::array<float, kMaxBands> weight {};
     float loudest = -100.0f;
     for (int b = 0; b < nb; ++b) loudest = juce::jmax (loudest, proc.getEngine().getBand (b).outputLevelDb.load());
     for (int b = 0; b < nb; ++b)
@@ -367,25 +413,18 @@ void HarmonicsAnalyzer::updateShares()
         const bool works = ignoreBypass || (! t.bypass.load() && t.mix.load() > 0.0005f && t.audible.load() > 0.0f);
         const float below = loudest - proc.getEngine().getBand (b).outputLevelDb.load();
         weight[(size_t) b] = works ? juce::jmax (1.0e-6f, juce::jlimit (0.0f, 1.0f, (60.0f - below) / 24.0f)) : 0.0f;
-        lo[(size_t) b] = b == 0 ? -1.0e3f : pointForFrequency (crossover.getCrossoverFrequency (b - 1));
-        hi[(size_t) b] = b == nb - 1 ? 1.0e6f : pointForFrequency (crossover.getCrossoverFrequency (b));
     }
 
-    const float pointsPerOctave = pointForFrequency (200.0f) - pointForFrequency (100.0f);
-    for (int i = 0; i < numPoints; ++i)
+    updateRegions();
+    for (size_t i = 0; i < (size_t) numPoints; ++i)
     {
-        auto& s = shares[(size_t) i];
-        auto& region = regions[(size_t) i];
-        float sum = 0.0f, all = 0.0f;
-        for (int b = 0; b < kMaxBands; ++b)
+        auto& s = shares[i];
+        float sum = 0.0f;
+        for (size_t b = 0; b < (size_t) kMaxBands; ++b)
         {
-            const float outside = juce::jmax (0.0f, lo[(size_t) b] - (float) i, (float) i - hi[(size_t) b]) / pointsPerOctave;
-            region[(size_t) b] = b < nb ? std::pow (10.0f, -3.0f * outside) : 0.0f;   // 30 dB per octave
-            s[(size_t) b] = region[(size_t) b] * weight[(size_t) b];
-            sum += s[(size_t) b];
-            all += region[(size_t) b];
+            s[b] = regions[i][b] * weight[b];
+            sum += s[b];
         }
-        for (auto& w : region) w /= all;
         if (sum > 0.0f) for (auto& w : s) w /= sum;
     }
 }
@@ -411,7 +450,7 @@ void HarmonicsAnalyzer::mapToPoints (double seconds)
 
     for (int i = 0; i < numPoints; ++i)
     {
-        const float f = frequencyForPoint ((float) i);
+        const float f = points[(size_t) i].hz;
         const float bLo = f / halfPoint / binHz, bHi = f * halfPoint / binHz;
         float o, ad, in = 0.0f, x, m;
 
@@ -450,12 +489,11 @@ void HarmonicsAnalyzer::mapToPoints (double seconds)
         ref[(size_t) i] = x;
         skirt[(size_t) i] = m;
 
-        const float tilt = kTiltDbPerOct * std::log2 (f / 1000.0f);
+        const float tilt = points[(size_t) i].tilt;
         target[(size_t) i] = toDb (o) + tilt;
         inTarget[(size_t) i] = toDb (in) + tilt;
     }
 
-    const int reach = (int) (kGainOctaves * (pointForFrequency (200.0f) - pointForFrequency (100.0f)));
     for (int i = 0; i < numPoints; ++i)
     {
         const float o = out[(size_t) i];
@@ -465,17 +503,20 @@ void HarmonicsAnalyzer::mapToPoints (double seconds)
         // What stands clearly higher than that came on top.
         if (o > 1.0e-13f)
         {
-            float xy = 0.0f, xx = 0.0f;
             const auto& here = regions[(size_t) i];
-            for (int j = juce::jmax (0, i - reach); j <= juce::jmin (numPoints - 1, i + reach); ++j)
+            const int first = juce::jmax (0, i - fitReach), n = juce::jmin (numPoints - 1, i + fitReach) + 1 - first;
+            const float* weight = fitWeights.data() + i * (2 * fitReach + 1) + first - i + fitReach;
+            std::array<float, 4> xy4 {}, xx4 {};   // four sums side by side, which the processor adds to at once
+            auto add = [&] (int k, size_t lane)
             {
-                const auto& there = regions[(size_t) j];
-                float same = 0.0f;
-                for (int b = 0; b < kMaxBands; ++b) same += here[(size_t) b] * there[(size_t) b];
-                const float w = same * nearness[(size_t) std::abs (i - j)] * ref[(size_t) j];
-                xy += w * out[(size_t) j];
-                xx += w * ref[(size_t) j];
-            }
+                const float w = weight[k] * ref[(size_t) (first + k)];
+                xy4[lane] += w * out[(size_t) (first + k)];
+                xx4[lane] += w * ref[(size_t) (first + k)];
+            };
+            int k = 0;
+            for (; k + 4 <= n; k += 4) for (int lane = 0; lane < 4; ++lane) add (k + lane, (size_t) lane);
+            for (; k < n; ++k) add (k, 0);
+            const float xy = xy4[0] + xy4[1] + xy4[2] + xy4[3], xx = xx4[0] + xx4[1] + xx4[2] + xx4[3];
             // Close to half the sample rate this crossover and the engine's oversampled one differ in shape: where two bands
             // of different level meet up there, allow for it.
             float loud = 0.0f, quiet = 1.0e9f;
@@ -486,7 +527,7 @@ void HarmonicsAnalyzer::mapToPoints (double seconds)
                     loud = juce::jmax (loud, g);
                     quiet = juce::jmin (quiet, g);
                 }
-            const float high = juce::jlimit (0.0f, 1.0f, (frequencyForPoint ((float) i) / (float) sampleRate - 0.08f) / 0.12f);
+            const float high = juce::jlimit (0.0f, 1.0f, (points[(size_t) i].hz / (float) sampleRate - 0.08f) / 0.12f);
             const float tolerance = kRiseTolerance * (1.0f + high * (juce::jmin (6.0f, loud / quiet) - 1.0f));
             if (xx > 0.0f) ad = juce::jlimit (ad, o, o - tolerance * ref[(size_t) i] * xy / xx - skirt[(size_t) i]);
         }
@@ -530,16 +571,40 @@ void HarmonicsAnalyzer::mapToPoints (double seconds)
         for (float s : shares[i]) any |= s > 0.0f;
         const float r = any && holdOff == 0 ? juce::jmax (0.0f, ratio[i] - kRatioFloor) / (1.0f - kRatioFloor) : 0.0f;
         // (differences down in the dark between two partials don't count: smoothing would spread them into the visible part)
-        const float level = toDb (meanOut[i]) + kTiltDbPerOct * std::log2 (frequencyForPoint ((float) i) / 1000.0f);
+        const float level = toDb (meanOut[i]) + points[i].tilt;
         gap[i] = juce::jlimit (0.0f, juce::jmin (kMaxGapDb, juce::jmax (0.0f, level - kDarkDb)), -20.0f * std::log10 (juce::jmax (1.0e-4f, 1.0f - std::sqrt (r))));
     }
     smooth (gap);
     for (size_t i = 0; i < (size_t) numPoints; ++i) clean[i] = output[i] - gap[i];
 }
 
+bool HarmonicsAnalyzer::movedVisibly() noexcept
+{
+    constexpr float visible = 0.01f, visibleShare = 0.002f;   // dB: a fraction of a pixel; less than one step of a colour
+    const float low = lowestShownDb;
+    auto differs = [low, visible] (float a, float b) { return std::abs (juce::jmax (low, a) - juce::jmax (low, b)) > visible; };
+    bool moved = false;
+    for (size_t i = 0; i < (size_t) numPoints && ! moved; ++i)
+    {
+        moved = differs (output[i], shownOutput[i]) || differs (clean[i], shownClean[i]) || (wantsInput && differs (input[i], shownInput[i]));
+        if (! moved && juce::jmax (low, output[i]) - juce::jmax (low, clean[i]) > visible)   // the colour of what is added
+            for (size_t b = 0; b < (size_t) kMaxBands; ++b) moved |= std::abs (shares[i][b] - shownShares[i][b]) > visibleShare;
+    }
+    if (! moved) return false;
+    shownOutput = output;
+    shownClean = clean;
+    shownInput = input;
+    shownShares = shares;
+    return true;
+}
+
 bool HarmonicsAnalyzer::update (double seconds)
 {
-    if (! active) return false;
+    return active && analyse (seconds) && movedVisibly();
+}
+
+bool HarmonicsAnalyzer::analyse (double seconds)
+{
     const double sr = proc.displayTaps.out[1].getSampleRate();
     if (std::abs (sr - sampleRate) > 0.5) prepare (sr);
 
@@ -558,6 +623,15 @@ bool HarmonicsAnalyzer::update (double seconds)
             for (auto& l : *v) { changed |= l > floorDb; l = juce::jmax (floorDb, l - fall); }
         return changed;
     }
+
+    if (quietSeconds > kRestAfter)
+    {
+        // nothing but silence for so long that all levels are down: no need to measure it
+        if (! resting) { clear(); resting = true; return true; }
+        pendingSeconds = 0.0;
+        return false;
+    }
+    resting = false;
 
     transform (refRing, refL, refR);
     transform (outRing, outL, outR);

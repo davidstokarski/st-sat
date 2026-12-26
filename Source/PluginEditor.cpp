@@ -20,7 +20,8 @@ StSatEditor::StSatEditor (StSatProcessor& p)
     headerStrip.setBufferedToImage (true);
     content.addAndMakeVisible (headerStrip);
     glass.setRadius (FloatingBandPanel::radius);
-    glass.setBehindPainter ([this] (juce::Graphics& g) { display.paintScene (g); });
+    glass.setBackdropStandsStill (true);
+    glass.setBehindPainter ([this] (juce::Graphics& g) { display.paintBehindGlass (g); });
     content.addAndMakeVisible (glass);
     content.addAndMakeVisible (footer);
     footer.setBufferedToImage (true);
