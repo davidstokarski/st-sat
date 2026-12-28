@@ -47,7 +47,7 @@ or copy `ST Sat.vst3` to `~/.vst3/`.
   size, pre-delay, tone, width, tail compression and ducking from this band, any band, all bands or the input
 - Modulation: LFOs (tempo sync), envelope followers (input or any band), macros — drag a connector onto any knob,
   drag the coloured arc to change depth
-- The notch at the bottom of the window folds the modulation section away, for a taller display; the spectrum runs behind it
+- The notch at the bottom of the window opens the modulation section and folds it away again, for a taller display; the spectrum runs behind it
 - Oversampling 1x–8x (switched safely off the audio thread), global input / mix / output / pan
 - Presets, A/B compare, undo/redo, resizable UI, native macOS menus
 

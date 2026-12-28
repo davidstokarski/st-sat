@@ -349,6 +349,7 @@ static int runTests()
 
     // ---- double-click types, Cmd-click resets, on every control that holds a number
     {
+        p.uiState.setProperty ("modulationOpen", true, nullptr);   // with the tiles' knobs
         std::unique_ptr<juce::AudioProcessorEditor> gestureEditor (p.createEditor());
         gestureEditor->setSize (StSatEditor::designWidth, StSatEditor::designHeight);
         const int tried = st::testing::checkGestures (*gestureEditor, [] (bool ok, const juce::String& what) { if (! ok) check (false, what); });
@@ -374,8 +375,20 @@ static int runTests()
         };
         p.uiState.removeProperty ("modulationOpen", nullptr);
         auto v = open (p);
-        check (v.sat->isModulationOpen() && v.strip->isVisible() && v.panel->getY() == StSatEditor::panelYOpen, "modulation section open by default");
+        check (! v.sat->isModulationOpen() && ! v.strip->isVisible() && v.panel->getY() == StSatEditor::panelYClosed, "modulation section closed by default");
         check (! p.uiState.hasProperty ("modulationOpen"), "opening the window does not write the section's state");
+        v.notch->onClick();
+        st::pumpMessages (1.5);
+        check (v.sat->isModulationOpen() && v.strip->isVisible() && v.panel->getY() == StSatEditor::panelYOpen, "the notch opens the section");
+        {
+            juce::MemoryBlock withOpen;
+            p.getStateInformation (withOpen);
+            StSatProcessor q;
+            q.setStateInformation (withOpen.getData(), (int) withOpen.getSize());
+            st::pumpMessages (0.02);
+            auto w = open (q);
+            check (w.sat->isModulationOpen() && w.strip->isVisible(), "an open section stays open in the session");
+        }
         check (v.display->getBottom() == v.footer->getY() && v.display->getBottom() > v.strip->getY() + 100, "the display runs behind the modulation tiles");
         v.strip->showPopover (0);
         v.notch->onClick();
@@ -536,6 +549,7 @@ struct SnapshotApp : juce::JUCEApplicationBase
             p.modMatrix.addRouting (st::mod::SourceId::lfo (0), stsat::ids::band (0, "tone_high"), -0.4f);
             p.uiState.setProperty ("selectedBand", 0, nullptr);
             p.uiState.setProperty ("dynExpanded", true, nullptr);
+            p.uiState.setProperty ("modulationOpen", true, nullptr);
         }, "03_updown_mod" });
         snap->jobs.push_back ({ [&p] { p.uiState.setProperty ("dynExpanded", false, nullptr); }, "04_small_scale", 0.75f });
 

@@ -28,7 +28,7 @@ StSatEditor::StSatEditor (StSatProcessor& p)
     header.setBufferedToImage (true);
     header.toFront (false);
 
-    modOpen.snap ((bool) proc.uiState.getProperty ("modulationOpen", true) ? 1.0f : 0.0f);
+    modOpen.snap ((bool) proc.uiState.getProperty ("modulationOpen", false) ? 1.0f : 0.0f);
     display.onBandSelected = [this] (int b) { selectBand (b); };
     display.onTypeLevel = [this] (int b) { selectBand (b); bandPanel->typeLevel(); };
     display.onFrame = [this] (double dt) { animate (dt); };
