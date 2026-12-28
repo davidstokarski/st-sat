@@ -120,9 +120,127 @@ struct Snapshotter : juce::Timer
 int runStateCompat (int& numChecks);   // StateCompat.cpp
 int runPictureTests (StSatProcessor&);   // PictureTests.cpp
 
+/** The global mix: bands that change nothing must stay flat at any mix (the dry signal once cancelled the bands around the
+    crossovers), and 0 % must be the delayed input itself. */
+static void testGlobalMix()
+{
+    using namespace stsat;
+    constexpr int order = 15, size = 1 << order, block = 512;
+    constexpr double sr = 48000.0;
+    juce::dsp::FFT fft (order);
+
+    auto settings = [] (int bands, int slope, int quality, float mix)
+    {
+        Engine::GlobalSettings g;
+        g.numBands = bands;
+        g.crossovers = { 120.0f, 500.0f, 1500.0f, 4000.0f, 9000.0f };
+        g.slope = (st::dsp::Crossover::Slope) slope;
+        g.qualityIndex = quality;
+        g.mix = mix;
+        return g;
+    };
+    auto start = [] (Engine& e, const Engine::GlobalSettings& g)
+    {
+        BandSettings b;
+        b.bypass = true;
+        for (int i = 0; i < kMaxBands; ++i) e.setBand (i, b);
+        e.setGlobal (g);
+        e.prepare (sr, block, 2);
+        e.setGlobal (g);
+    };
+
+    for (int quality = 0; quality < 4; ++quality)
+        for (int slope = 0; slope < 3; ++slope)
+            for (int bands : { 1, 2, 4, 6 })
+                for (float mix : { 0.0f, 0.25f, 0.5f, 0.75f, 1.0f })
+                {
+                    auto e = std::make_unique<Engine>();
+                    start (*e, settings (bands, slope, quality, mix));
+                    std::vector<float> data ((size_t) size * 2, 0.0f);
+                    juce::AudioBuffer<float> buf (2, block);
+                    for (int pos = 0; pos < size; pos += block)
+                    {
+                        buf.clear();
+                        if (pos == 0) for (int c = 0; c < 2; ++c) buf.setSample (c, 0, 1.0f);
+                        e->process (buf, block);
+                        std::copy_n (buf.getReadPointer (1), block, data.begin() + pos);
+                    }
+                    const juce::String what = juce::String (bands) + " bands, slope " + juce::String (slope) + ", quality "
+                                              + juce::String (quality) + ", mix " + juce::String (mix);
+                    if (mix <= 0.0f)
+                    {
+                        float off = 0.0f;
+                        for (int i = 0; i < size; ++i)
+                            off = juce::jmax (off, std::abs (data[(size_t) i] - (i == e->getLatencySamples() ? 1.0f : 0.0f)));
+                        check (off < 1.0e-6f, "mix at 0 % is the delayed input: " + what);
+                        continue;
+                    }
+                    fft.performFrequencyOnlyForwardTransform (data.data(), true);
+                    float worst = 0.0f, worstHz = 0.0f;
+                    for (int i = 1; i < size / 2; ++i)
+                    {
+                        const float hz = (float) (i * sr / size);
+                        if (hz < 25.0f || hz > 16000.0f) continue;
+                        const float db = juce::Decibels::gainToDecibels (data[(size_t) i], -150.0f);
+                        if (std::abs (db) > std::abs (worst)) { worst = db; worstHz = hz; }
+                    }
+                    check (std::abs (worst) < 0.1f, "global mix is flat: " + what + ": " + juce::String (worst, 2) + " dB at " + juce::String (worstHz, 0) + " Hz");
+                }
+
+    // The dry signal has no input gain: +12 dB in, half mix -> (1 + 3.98) / 2 at every frequency, the crossovers included.
+    {
+        auto g = settings (3, 1, 1, 0.5f);
+        g.inputGainDb = 12.0f;
+        auto e = std::make_unique<Engine>();
+        start (*e, g);
+        std::vector<float> data ((size_t) size * 2, 0.0f);
+        juce::AudioBuffer<float> buf (2, block);
+        for (int pos = 0; pos < size; pos += block)
+        {
+            buf.clear();
+            if (pos == 0) buf.setSample (0, 0, 1.0f);
+            e->process (buf, block);
+            std::copy_n (buf.getReadPointer (0), block, data.begin() + pos);
+        }
+        fft.performFrequencyOnlyForwardTransform (data.data(), true);
+        const float want = 0.5f + 0.5f * juce::Decibels::decibelsToGain (12.0f);
+        float off = 0.0f;
+        for (float hz : { 60.0f, 120.0f, 250.0f, 500.0f, 1000.0f, 4000.0f, 12000.0f })
+            off = juce::jmax (off, std::abs (juce::Decibels::gainToDecibels (data[(size_t) juce::roundToInt (hz * size / sr)] / want)));
+        check (off < 0.1f, "the dry signal has no input gain: off by " + juce::String (off, 2) + " dB");
+    }
+
+    // Mix moving to and from 0 % and 100 %, and bands coming and going: a low sine never jumps.
+    // (A band-count change itself steps with the wet signal, so it only happens at 0 %.)
+    auto e = std::make_unique<Engine>();
+    start (*e, settings (4, 1, 1, 1.0f));
+    juce::AudioBuffer<float> buf (2, block);
+    const float amp = 0.5f, w = juce::MathConstants<float>::twoPi * 100.0f / (float) sr;
+    float last = 0.0f, jump = 0.0f;
+    int pos = 0;
+    for (auto [mix, bands] : { std::pair { 1.0f, 4 }, { 0.5f, 4 }, { 1.0f, 4 }, { 0.0f, 4 }, { 0.0f, 2 }, { 0.5f, 2 }, { 0.0f, 2 }, { 1.0f, 2 }, { 0.3f, 2 } })
+    {
+        e->setGlobal (settings (bands, 1, 1, mix));
+        for (int b = 0; b < 12; ++b)
+        {
+            for (int i = 0; i < block; ++i, ++pos)
+                for (int c = 0; c < 2; ++c) buf.setSample (c, i, amp * (float) std::sin ((double) w * pos));
+            e->process (buf, block);
+            for (int i = 0; i < block; ++i)
+            {
+                jump = juce::jmax (jump, std::abs (buf.getSample (0, i) - last));
+                last = buf.getSample (0, i);
+            }
+        }
+    }
+    check (jump < amp * w * 1.3f, "moving the global mix does not click: " + juce::String (jump / (amp * w), 2) + " x the sine's steepest step");
+}
+
 static int runTests()
 {
     juce::ScopedJuceInitialiser_GUI gui;
+
+    testGlobalMix();
 
     auto proc = std::make_unique<StSatProcessor>();
     auto& p = *proc;

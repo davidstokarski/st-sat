@@ -161,6 +161,7 @@ private:
     juce::AudioBuffer<float> osInput, dryBuffer, ramps;
 
     st::dsp::LinearSmoother inGain, outGain, mixSmoother, panL, panR;
+    st::dsp::LinearSmoother dryMatch;   // the dry signal: 0 = plain delayed input (mix at 0 %, bypass), 1 = the split's raw sum
     double baseRate = 48000.0;
     int maxBlock = 0, numCh = 2, currentFactor = -1;
 

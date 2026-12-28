@@ -544,13 +544,14 @@ void Engine::prepare (double sampleRate, int maxBlockSize, int channels)
     for (auto& b : bandBuffers)
         b.setSize (numCh, maxOs, false, false, true);
     osInput.setSize (numCh, maxOs, false, false, true);
-    ramps.setSize (4, maxBlockSize, false, false, true);
+    ramps.setSize (5, maxBlockSize, false, false, true);
 
-    for (auto* s : { &inGain, &outGain, &mixSmoother, &panL, &panR })
+    for (auto* s : { &inGain, &outGain, &mixSmoother, &panL, &panR, &dryMatch })
         s->prepare (sampleRate, 30.0);
     inGain.setCurrentAndTarget (juce::Decibels::decibelsToGain (global.inputGainDb));
     outGain.setCurrentAndTarget (juce::Decibels::decibelsToGain (global.outputGainDb));
     mixSmoother.setCurrentAndTarget (global.mix);
+    dryMatch.setCurrentAndTarget (global.mix > 0.0f ? 1.0f : 0.0f);
     panL.setCurrentAndTarget (1.0f);
     panR.setCurrentAndTarget (1.0f);
 
@@ -614,6 +615,7 @@ void Engine::setGlobal (const GlobalSettings& g) noexcept
     inGain.setTarget (juce::Decibels::decibelsToGain (g.inputGainDb));
     outGain.setTarget (juce::Decibels::decibelsToGain (g.outputGainDb));
     mixSmoother.setTarget (juce::jlimit (0.0f, 1.0f, g.mix));
+    dryMatch.setTarget (g.mix > 0.0f ? 1.0f : 0.0f);
     const float p = juce::jlimit (-1.0f, 1.0f, g.outputPan);
     panL.setTarget (p <= 0.0f ? 1.0f : std::cos (p * juce::MathConstants<float>::halfPi));
     panR.setTarget (p >= 0.0f ? 1.0f : std::cos (-p * juce::MathConstants<float>::halfPi));
@@ -634,9 +636,13 @@ void Engine::process (juce::AudioBuffer<float>& buffer, int n) noexcept
 
     const bool mixUnity = ! mixSmoother.isSmoothing() && juce::exactlyEqual (mixSmoother.getCurrent(), 1.0f);
     const bool bypassOs = currentFactor == 0;
-    // The mix at the end reads the dry signal whenever anything there moves (output gain and pan too).
-    const bool outMoves = outGain.isSmoothing() || panL.isSmoothing() || panR.isSmoothing();
-    const bool needDry = ! bypassOs || ! mixUnity || outMoves;
+    const bool needDry = ! bypassOs || ! mixUnity;
+
+    // The summed bands carry the crossover's phase shift, and a plain dry signal would cancel them around the crossovers.
+    // So the dry side of the mix is the raw sum of the same split, kept in `osInput` before the bands are processed
+    // (it also shares the oversampler's own phase). At 0 % (and bypass) it is the plain delayed input; `dryMatch` fades between the two.
+    const bool matchMoves = dryMatch.isSmoothing();
+    const bool needSplitSum = ! mixUnity && (matchMoves || dryMatch.getCurrent() > 0.0f);
 
     // Dry path (latency compensated) for the global mix; at 1x with mix=100% there is no latency state to keep warm.
     if (needDry)
@@ -650,11 +656,11 @@ void Engine::process (juce::AudioBuffer<float>& buffer, int n) noexcept
         }
     }
 
-    // Input gain
+    // Input gain (while it moves, its ramp stays in row 0 until the mix below)
+    const bool inMoves = inGain.isSmoothing();
     {
-        const bool moves = inGain.isSmoothing();
         const float now = inGain.getCurrent();
-        if (moves)
+        if (inMoves)
         {
             inGain.fillRamp (ramps.getWritePointer (0), n);
             const float* ramp = ramps.getReadPointer (0);
@@ -705,6 +711,9 @@ void Engine::process (juce::AudioBuffer<float>& buffer, int n) noexcept
         float* upPtrs[2] = { up.getChannelPointer (0), channels > 1 ? up.getChannelPointer (1) : nullptr };
         juce::AudioBuffer<float> bandView (upPtrs, channels, osN);
         crossover.process (bandView, &bandView, osN);
+        if (needSplitSum)
+            for (int c = 0; c < channels; ++c)
+                osInput.copyFrom (c, 0, upPtrs[c], osN);
         if (onBandSplit && (wantBandSplitMask & 1u)) onBandSplit (0, bandView, osN);
         bands[0].process (bandView, osN);
         if (anySpace)
@@ -726,6 +735,13 @@ void Engine::process (juce::AudioBuffer<float>& buffer, int n) noexcept
             osInput.copyFrom (c, 0, up.getChannelPointer ((size_t) c), osN);
         juce::AudioBuffer<float> osView (osInput.getArrayOfWritePointers(), channels, osN);
         crossover.process (osView, bandBuffers.data(), osN);
+        if (needSplitSum)
+            for (int c = 0; c < channels; ++c)
+            {
+                osInput.copyFrom (c, 0, bandBuffers[0], c, 0, osN);
+                for (int b = 1; b < active; ++b)
+                    osInput.addFrom (c, 0, bandBuffers[(size_t) b], c, 0, osN);
+            }
 
         std::array<float, kMaxBands> bandPeak {};
         float allPeak = 0.0f;
@@ -774,73 +790,82 @@ void Engine::process (juce::AudioBuffer<float>& buffer, int n) noexcept
         }
     }
 
-    // Down-sample back into `buffer`
-    if (! bypassOs)
-        oversampler.processDown (block);
-
-    // Global mix, output gain & pan
-    const bool moves = mixSmoother.isSmoothing() || outGain.isSmoothing() || panL.isSmoothing() || panR.isSmoothing();
-    if (moves)
+    // Global mix, before down-sampling so that the split's raw sum shares the bands' way down. out = m * bands + (1 - m) * dry
+    const bool dryMoves = mixSmoother.isSmoothing() || matchMoves;
+    float plainDry = 0.0f;                             // gain of the plain delayed dry signal, added after down-sampling
+    float* plainDryRamp = ramps.getWritePointer (4);   // ... while it moves
+    if (mixUnity)
     {
-        mixSmoother.fillRamp (ramps.getWritePointer (0), n);
-        outGain.fillRamp (ramps.getWritePointer (1), n);
-        panL.fillRamp (ramps.getWritePointer (2), n);
-        panR.fillRamp (ramps.getWritePointer (3), n);
-        const float* m = ramps.getReadPointer (0);
-        const float* g = ramps.getReadPointer (1);
+        dryMatch.skip (n);
+    }
+    else if (! dryMoves && ! inMoves)
+    {
+        const float m = mixSmoother.getCurrent(), match = dryMatch.getCurrent();
+        const float splitGain = (1.0f - m) * match / inGain.getCurrent();   // the dry signal has no input gain
+        plainDry = (1.0f - m) * (1.0f - match);
         for (int c = 0; c < channels; ++c)
         {
-            float* x = buffer.getWritePointer (c);
-            const float* d = dryBuffer.getReadPointer (c);
-            const float* p = ramps.getReadPointer (2 + c);
-            int i = 0;
-            if (channels == 2)
-            {
-                for (; i + 4 <= n; i += 4)
-                {
-                    const Float4 dv = load4 (d + i);
-                    store4 (x + i, (dv + load4 (m + i) * (load4 (x + i) - dv)) * load4 (g + i) * load4 (p + i));
-                }
-                for (; i < n; ++i) x[i] = (d[i] + m[i] * (x[i] - d[i])) * g[i] * p[i];
-            }
-            else
-            {
-                for (; i + 4 <= n; i += 4)
-                {
-                    const Float4 dv = load4 (d + i);
-                    store4 (x + i, (dv + load4 (m + i) * (load4 (x + i) - dv)) * load4 (g + i));
-                }
-                for (; i < n; ++i) x[i] = (d[i] + m[i] * (x[i] - d[i])) * g[i];
-            }
+            float* x = up.getChannelPointer ((size_t) c);
+            juce::FloatVectorOperations::multiply (x, m, osN);
+            if (needSplitSum) juce::FloatVectorOperations::addWithMultiply (x, osInput.getReadPointer (c), splitGain, osN);
         }
     }
     else
     {
-        const float m = mixSmoother.getCurrent(), g = outGain.getCurrent();
+        float* wetRamp = ramps.getWritePointer (1);
+        float* splitRamp = ramps.getWritePointer (2);
+        const float* inRamp = ramps.getReadPointer (0);
+        const float inNow = inGain.getCurrent();
+        mixSmoother.fillRamp (wetRamp, n);
+        dryMatch.fillRamp (splitRamp, n);
+        for (int i = 0; i < n; ++i)
+        {
+            const float dryGain = 1.0f - wetRamp[i], match = splitRamp[i];
+            plainDryRamp[i] = dryGain * (1.0f - match);
+            splitRamp[i] = dryGain * match / (inMoves ? inRamp[i] : inNow);
+        }
+        const int factor = osN / n;
         for (int c = 0; c < channels; ++c)
         {
-            float* x = buffer.getWritePointer (c);
-            const float p = channels == 2 ? (c == 0 ? panL : panR).getCurrent() : 1.0f;
-            const float gp = g * p;
-            if (mixUnity)
-            {
-                if (! juce::exactlyEqual (gp, 1.0f))
-                {
-                    const Float4 vgp = four (gp);
-                    int i = 0;
-                    for (; i + 4 <= n; i += 4) store4 (x + i, load4 (x + i) * vgp);
-                    for (; i < n; ++i) x[i] *= gp;
-                }
-            }
-            else
-            {
-                const float* d = dryBuffer.getReadPointer (c);
-                const float gw = m * gp, gd = (1.0f - m) * gp;
-                const Float4 vgw = four (gw), vgd = four (gd);
-                int i = 0;
-                for (; i + 4 <= n; i += 4) store4 (x + i, vgd * load4 (d + i) + vgw * load4 (x + i));
-                for (; i < n; ++i) x[i] = gd * d[i] + gw * x[i];
-            }
+            float* x = up.getChannelPointer ((size_t) c);
+            const float* raw = osInput.getReadPointer (c);
+            for (int i = 0; i < n; ++i)
+                for (int k = i * factor; k < (i + 1) * factor; ++k)
+                    x[k] = wetRamp[i] * x[k] + (needSplitSum ? splitRamp[i] * raw[k] : 0.0f);
+        }
+    }
+
+    // Down-sample back into `buffer`
+    if (! bypassOs)
+        oversampler.processDown (block);
+
+    if (! mixUnity)
+        for (int c = 0; c < channels; ++c)
+        {
+            if (dryMoves || inMoves)
+                juce::FloatVectorOperations::addWithMultiply (buffer.getWritePointer (c), dryBuffer.getReadPointer (c), plainDryRamp, n);
+            else if (plainDry > 0.0f)
+                juce::FloatVectorOperations::addWithMultiply (buffer.getWritePointer (c), dryBuffer.getReadPointer (c), plainDry, n);
+        }
+
+    // Output gain & pan
+    if (outGain.isSmoothing() || panL.isSmoothing() || panR.isSmoothing())
+    {
+        outGain.fillRamp (ramps.getWritePointer (1), n);
+        panL.fillRamp (ramps.getWritePointer (2), n);
+        panR.fillRamp (ramps.getWritePointer (3), n);
+        for (int c = 0; c < channels; ++c)
+        {
+            juce::FloatVectorOperations::multiply (buffer.getWritePointer (c), ramps.getReadPointer (1), n);
+            if (channels == 2) juce::FloatVectorOperations::multiply (buffer.getWritePointer (c), ramps.getReadPointer (2 + c), n);
+        }
+    }
+    else
+    {
+        for (int c = 0; c < channels; ++c)
+        {
+            const float gp = outGain.getCurrent() * (channels == 2 ? (c == 0 ? panL : panR).getCurrent() : 1.0f);
+            if (! juce::exactlyEqual (gp, 1.0f)) juce::FloatVectorOperations::multiply (buffer.getWritePointer (c), gp, n);
         }
     }
 
