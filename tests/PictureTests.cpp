@@ -279,6 +279,8 @@ void testKeptPictures (StSatProcessor& p)
     d.mouseExit (ev ({}));                                                 same ("pointing nowhere");
     p.modMatrix.addRouting (st::mod::SourceId::lfo (0), ids::band (1, "drive"), 0.3f);      same ("a modulation");
     p.modMatrix.addRouting (st::mod::SourceId::macro (0), ids::band (1, "mix"), 0.3f);      same ("a second one");
+    p.modMatrix.addRouting (st::mod::SourceId::macro (0), ids::crossover (1), 0.2f);        same ("a modulated crossover");
+    p.modMatrix.setRoutingDepth (st::mod::SourceId::macro (0), ids::crossover (1), 0.3f);   same ("its depth");
     p.modMatrix.clearRoutings();                                           same ("no modulation");
     p.addBand (8000.0f);                                                   same ("one band more");
     p.removeBand (0);                                                      same ("one band less");

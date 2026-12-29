@@ -236,6 +236,224 @@ static void testGlobalMix()
     check (jump < amp * w * 1.3f, "moving the global mix does not click: " + juce::String (jump / (amp * w), 2) + " x the sine's steepest step");
 }
 
+/** LFOs, envelopes and macros on the crossovers: what the engine splits at, how it sounds, and the display's part of it. */
+static void testCrossoverModulation()
+{
+    using namespace stsat;
+    using Source = st::mod::SourceId;
+    const auto xo = [] (int i) { return ids::crossover (i); };
+    auto make = [] (int bands)
+    {
+        auto q = std::make_unique<StSatProcessor>();
+        q->setPlayConfigDetails (2, 2, 48000.0, 256);
+        q->prepareToPlay (48000.0, 256);
+        setParam (*q, ids::numBands, (float) bands);
+        for (int i = 0; i < kMaxCrossovers; ++i) setParam (*q, ids::crossover (i), 200.0f * std::pow (3.0f, (float) i));
+        return q;
+    };
+    auto macroTo = [] (StSatProcessor& q, float v) { q.param (q.modMatrix.getParamId (Source::macro (0))).setValueNotifyingHost (v); };
+    bool finite = true;
+
+    // ---- a macro moves the split by its depth (a quarter of 20 Hz .. 20 kHz = x 1000^0.25), and only that one
+    {
+        auto q = make (3);
+        q->modMatrix.addRouting (Source::macro (0), xo (0), 0.25f);
+        for (float v : { 0.0f, 0.5f, 1.0f })
+        {
+            macroTo (*q, v);
+            runNoise (*q, 30, 256, finite);
+            const float expected = 200.0f * std::pow (1000.0f, 0.25f * v), got = q->getEngine().getCrossover().getCrossoverFrequency (0);
+            check (std::abs (got / expected - 1.0f) < 0.01f, "macro at " + juce::String (v) + " puts the crossover at " + juce::String (expected, 1) + " Hz: " + juce::String (got, 1));
+        }
+        check (std::abs (q->apvts.getRawParameterValue (xo (0))->load() - 200.0f) < 0.1f, "the crossover's own value stays");
+        q->modMatrix.clearRoutings();
+        runNoise (*q, 30, 256, finite);
+        check (std::abs (q->getEngine().getCrossover().getCrossoverFrequency (0) - 200.0f) < 0.1f, "without the routing the crossover is back at its value");
+    }
+
+    // ---- it is heard: with the low band muted, a tone passes or not depending on the macro
+    {
+        auto q = make (2);
+        setParam (*q, xo (0), 200.0f);
+        setParam (*q, ids::band (0, "mute"), 1.0f);
+        setParam (*q, ids::band (1, "bypass"), 1.0f);
+        q->modMatrix.addRouting (Source::macro (0), xo (0), 0.5f);   // to 6.3 kHz
+        juce::int64 pos = 0;
+        auto level = [&]
+        {
+            juce::AudioBuffer<float> buf (2, 256);
+            juce::MidiBuffer midi;
+            float peak = 0.0f;
+            for (int b = 0; b < 120; ++b)
+            {
+                for (int i = 0; i < 256; ++i, ++pos)
+                    for (int c = 0; c < 2; ++c) buf.setSample (c, i, 0.25f * (float) std::sin (juce::MathConstants<double>::twoPi * 1000.0 * (double) pos / 48000.0));
+                q->processBlock (buf, midi);
+                if (b > 60) peak = juce::jmax (peak, buf.getMagnitude (0, 256));
+            }
+            return juce::Decibels::gainToDecibels (peak / 0.25f);
+        };
+        macroTo (*q, 0.0f);
+        const float open = level();
+        macroTo (*q, 1.0f);
+        const float shut = level();
+        check (open > -1.0f && shut < -40.0f, "1 kHz passes above a 200 Hz split and not below a 6.3 kHz one: " + juce::String (open, 1) + " dB, " + juce::String (shut, 1) + " dB");
+    }
+
+    // ---- an LFO sweeps it both ways, an envelope follower with the level
+    {
+        auto q = make (2);
+        setParam (*q, xo (0), 1000.0f);
+        setParam (*q, q->modMatrix.getParamId (Source::lfo (0), st::mod::ids::sync), 0.0f);
+        setParam (*q, q->modMatrix.getParamId (Source::lfo (0), st::mod::ids::rate), 4.0f);
+        q->modMatrix.addRouting (Source::lfo (0), xo (0), 0.2f);
+        float lo = 1.0e6f, hi = 0.0f;
+        for (int b = 0; b < 200; ++b)
+        {
+            runNoise (*q, 1, 256, finite);
+            const float f = q->getEngine().getCrossover().getCrossoverFrequency (0);
+            lo = juce::jmin (lo, f);
+            hi = juce::jmax (hi, f);
+        }
+        const float reach = std::pow (1000.0f, 0.2f);
+        check (std::abs (hi / (1000.0f * reach) - 1.0f) < 0.05f && std::abs (lo * reach / 1000.0f - 1.0f) < 0.05f,
+               "an LFO sweeps the crossover: " + juce::String (lo, 0) + " to " + juce::String (hi, 0) + " Hz");
+
+        q->modMatrix.clearRoutings();
+        q->modMatrix.addRouting (Source::envelope (0), xo (0), 0.3f);
+        runNoise (*q, 100, 256, finite);
+        const float loud = q->getEngine().getCrossover().getCrossoverFrequency (0);
+        juce::AudioBuffer<float> silence (2, 256);
+        juce::MidiBuffer midi;
+        for (int b = 0; b < 800; ++b) { silence.clear(); q->processBlock (silence, midi); }
+        const float quiet = q->getEngine().getCrossover().getCrossoverFrequency (0);
+        check (loud > 1100.0f && std::abs (quiet - 1000.0f) < 30.0f, "an envelope opens the crossover with the level: " + juce::String (loud, 0) + " Hz, in silence " + juce::String (quiet, 0) + " Hz");
+    }
+
+    // ---- fast and far, over each other: in order, bounded, finite, at every quality and slope
+    for (int quality = 0; quality < 4; ++quality)
+        for (int slope = 0; slope < 3; ++slope)
+        {
+            auto q = make (6);
+            setParam (*q, ids::quality, (float) quality);
+            q->applyQualityChange();
+            setParam (*q, ids::slope, (float) slope);
+            for (int l = 0; l < 2; ++l)
+            {
+                setParam (*q, q->modMatrix.getParamId (Source::lfo (l), st::mod::ids::sync), 0.0f);
+                setParam (*q, q->modMatrix.getParamId (Source::lfo (l), st::mod::ids::rate), l == 0 ? 20.0f : 7.0f);
+                setParam (*q, q->modMatrix.getParamId (Source::lfo (l), st::mod::ids::shape), l == 0 ? 4.0f : 0.0f);   // square, sine
+            }
+            for (int i = 0; i < kMaxCrossovers; ++i) q->modMatrix.addRouting (Source::lfo (i % 2), xo (i), i % 2 ? -1.0f : 1.0f);
+            const auto what = " (quality " + juce::String (quality) + ", slope " + juce::String (slope) + ")";
+            bool ordered = true;
+            float peak = 0.0f;
+            for (int b = 0; b < 200; ++b)
+            {
+                peak = juce::jmax (peak, runNoise (*q, 1, 256, finite));
+                for (int i = 1; i < kMaxCrossovers; ++i)
+                    ordered &= q->getEngine().getCrossover().getCrossoverFrequency (i) > q->getEngine().getCrossover().getCrossoverFrequency (i - 1);
+            }
+            check (ordered, "modulated crossovers stay in order" + what);
+            check (peak < 8.0f, "extreme crossover modulation stays bounded" + what + ": " + juce::String (peak));
+        }
+    check (finite, "crossover modulation: output finite");
+
+    // ---- a moving split does not click: nothing above a low sine, compared with the split at rest
+    {
+        auto roughness = [&] (float depth)
+        {
+            auto q = make (2);
+            setParam (*q, xo (0), 1000.0f);
+            for (int b = 0; b < 2; ++b) setParam (*q, ids::band (b, "bypass"), 1.0f);
+            setParam (*q, q->modMatrix.getParamId (Source::lfo (0), st::mod::ids::sync), 0.0f);
+            setParam (*q, q->modMatrix.getParamId (Source::lfo (0), st::mod::ids::rate), 3.0f);
+            setParam (*q, q->modMatrix.getParamId (Source::lfo (0), st::mod::ids::shape), 4.0f);   // square: the hardest jumps
+            if (depth > 0.0f) q->modMatrix.addRouting (Source::lfo (0), xo (0), depth);
+            juce::AudioBuffer<float> buf (2, 256);
+            juce::MidiBuffer midi;
+            float last = 0.0f, jump = 0.0f;
+            for (int b = 0, pos = 0; b < 400; ++b)
+            {
+                for (int i = 0; i < 256; ++i, ++pos)
+                    for (int c = 0; c < 2; ++c) buf.setSample (c, i, 0.5f * (float) std::sin (juce::MathConstants<double>::twoPi * 200.0 * pos / 48000.0));
+                q->processBlock (buf, midi);
+                for (int i = 0; i < 256; ++i)
+                {
+                    if (b > 20) jump = juce::jmax (jump, std::abs (buf.getSample (0, i) - last));
+                    last = buf.getSample (0, i);
+                }
+            }
+            return jump;
+        };
+        const float still = roughness (0.0f), moving = roughness (0.3f);
+        check (moving < still * 1.5f, "jumping crossovers do not click: " + juce::String (moving / still, 2) + " x the steepest step at rest");
+    }
+
+    // ---- in the window: a source dropped on a split is routed to it, its range is drawn, the bar sets the depth, one undo takes it back
+    {
+        auto q = make (3);
+        q->uiState.setProperty ("modulationOpen", true, nullptr);
+        std::unique_ptr<juce::AudioProcessorEditor> ed (q->createEditor());
+        ed->setSize (StSatEditor::designWidth, StSatEditor::designHeight);
+        auto& d = *findChild<MultibandDisplay> (*ed);
+        auto& strip = *findChild<st::ModulationStrip> (*ed);
+        auto settle = [&d] { for (int i = 0; i < 60; ++i) d.advanceFrame (1.0 / 60.0); };
+        settle();
+
+        auto dropAt = [&] (int source, juce::Point<float> pos)
+        {
+            juce::DragAndDropTarget::SourceDetails s (st::Knob::makeModulationDragDescription (source, juce::Colours::orange), &strip, pos.toInt());
+            check (d.isInterestedInDragSource (s), "the display takes modulation sources");
+            d.itemDragEnter (s);
+            d.itemDragMove (s);
+            d.itemDropped (s);
+            settle();
+        };
+        int n = 0;
+        for (auto src : { Source::lfo (0), Source::envelope (0), Source::macro (0) })
+        {
+            dropAt (q->modMatrix.getSourceIndex (src), d.getCrossoverGrip (1));
+            check (q->modMatrix.getRouting (src, xo (1)).has_value() && q->modMatrix.getNumRoutings() == ++n, "dropping " + q->modMatrix.getSourceName (src) + " on a crossover routes it");
+        }
+        dropAt (0, d.getCrossoverGrip (0).withY (80.0f));
+        check (q->modMatrix.getRouting (Source::lfo (0), xo (0)).has_value(), "the line above the grip takes a source, too");
+        dropAt (0, { d.getBandCentreX (1), 80.0f });
+        check (q->modMatrix.getNumRoutings() == n + 1, "a drop between the splits routes nothing");
+
+        q->modMatrix.clearRoutings();
+        q->modMatrix.addRouting (Source::macro (0), xo (0), 0.25f);
+        settle();
+        const auto before = d.getCrossoverModulation (0);
+        const float width = (float) d.getWidth();
+        check (before.active && ! d.getCrossoverModulation (1).active && std::abs ((before.hi - before.lo) - 0.25f * width) < 1.0f, "the range bar is as wide as the depth");
+        macroTo (*q, 1.0f);
+        runNoise (*q, 30, 256, finite);
+        settle();
+        check (std::abs (d.getCrossoverModulation (0).now - before.hi) < 1.5f, "the moving line follows the source");
+
+        const juce::Point<float> end { before.hi, before.y };
+        const auto now = juce::Time::getCurrentTime();
+        auto ev = [&] (juce::Point<float> pos, bool dragged) { return juce::MouseEvent (juce::Desktop::getInstance().getMainMouseSource(), pos, juce::ModifierKeys (juce::ModifierKeys::leftButtonModifier), 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, &d, &d, now, end, now, 1, dragged); };
+        d.mouseDown (ev (end, false));
+        d.mouseDrag (ev (end.translated (0.05f * width, 0.0f), true));
+        d.mouseDrag (ev (end.translated (0.1f * width, 0.0f), true));
+        d.mouseUp (ev (end.translated (0.1f * width, 0.0f), true));
+        check (std::abs (q->modMatrix.getRouting (Source::macro (0), xo (0))->depth - 0.35f) < 0.005f, "dragging the bar's end sets the depth");
+        check (std::abs (q->apvts.getRawParameterValue (xo (0))->load() - 200.0f) < 0.1f, "... and leaves the crossover where it is");
+        q->undoManager.undo();
+        check (std::abs (q->modMatrix.getRouting (Source::macro (0), xo (0))->depth - 0.25f) < 0.005f, "one undo takes the depth back");
+        ed.reset();
+
+        juce::MemoryBlock state;
+        q->getStateInformation (state);
+        StSatProcessor r;
+        r.setStateInformation (state.getData(), (int) state.getSize());
+        const auto back = r.modMatrix.getRouting (Source::macro (0), xo (0));
+        check (back.has_value() && std::abs (back->depth - 0.25f) < 0.005f, "the session keeps a crossover's modulation");
+    }
+}
+
 static int runTests()
 {
     juce::ScopedJuceInitialiser_GUI gui;
@@ -298,6 +516,27 @@ static int runTests()
     p.addBand (100.0f);
     check (p.modMatrix.getRouting (st::mod::SourceId::lfo (1), stsat::ids::band (2, "drive")).has_value(), "routing follows band on add");
     p.modMatrix.clearRoutings();
+
+    // ---- ... and a crossover keeps its modulation; a crossover that goes takes it along
+    {
+        const auto lfo = st::mod::SourceId::lfo (0), macro = st::mod::SourceId::macro (1);
+        auto routed = [&p] (st::mod::SourceId s, int i) { return p.modMatrix.getRouting (s, stsat::ids::crossover (i)).has_value(); };
+        p.presets.loadPreset (0);
+        p.modMatrix.clearRoutings();
+        p.addBand (300.0f);
+        p.addBand (3000.0f);
+        p.modMatrix.addRouting (lfo, stsat::ids::crossover (0), 0.2f);      // at 300 Hz
+        p.modMatrix.addRouting (macro, stsat::ids::crossover (1), -0.1f);   // at 3 kHz
+        p.addBand (1000.0f);
+        check (routed (lfo, 0) && routed (macro, 2) && p.modMatrix.getNumRoutings() == 2, "crossover routings follow their split when a band is added between");
+        p.removeBand (0);
+        check (! routed (lfo, 0) && routed (macro, 1) && p.modMatrix.getNumRoutings() == 1, "a removed crossover's routing goes, the others move down");
+        p.removeBand (p.getNumBands() - 1);
+        check (p.modMatrix.getNumRoutings() == 0, "removing the top band removes the routing of the split below it");
+        p.modMatrix.clearRoutings();
+    }
+
+    testCrossoverModulation();
 
     // ---- State round trip
     juce::MemoryBlock state;
@@ -601,6 +840,32 @@ struct SnapshotApp : juce::JUCEApplicationBase
                 if (panel->onSpaceDetail) panel->onSpaceDetail();
         } });
         snap->jobs.push_back ({ {}, "11_modulation_closed_small", 0.75f });
+
+        // modulated crossovers: open, folded, small, a source over a split, the range bar pointed at
+        auto splits = [&p, modulated]
+        {
+            modulated();
+            p.modMatrix.clearRoutings();
+            p.modMatrix.addRouting (st::mod::SourceId::lfo (0), stsat::ids::crossover (0), 0.12f);
+            p.modMatrix.addRouting (st::mod::SourceId::envelope (0), stsat::ids::crossover (1), 0.15f);
+        };
+        snap->jobs.push_back ({ splits, "13_crossover_modulation" });
+        snap->jobs.push_back ({ {}, "14_crossover_modulation_folded", 1.0f, toggle });
+        snap->jobs.push_back ({ {}, "15_crossover_modulation_small", 0.75f });
+        snap->jobs.push_back ({ splits, "16_crossover_drop", 1.0f, [&p] (juce::Component& ed)
+        {
+            auto& d = *findChild<stsat::MultibandDisplay> (ed);
+            p.modMatrix.clearRoutings();
+            for (auto* c : d.getChildren())
+                if (auto* z = dynamic_cast<st::ModulationZones*> (c)) z->setModulationZoneHint (0, true, p.modMatrix.getSourceColour (0));
+            d.itemDragMove ({ st::Knob::makeModulationDragDescription (0, p.modMatrix.getSourceColour (0)), &d, d.getCrossoverGrip (0).toInt() });
+        } });
+        snap->jobs.push_back ({ splits, "17_crossover_depth", 1.0f, [] (juce::Component& ed)
+        {
+            auto& d = *findChild<stsat::MultibandDisplay> (ed);
+            const auto& m = d.getCrossoverModulation (1);
+            d.mouseMove (st::testing::mouseEvent (d, { m.hi - 2.0f, m.y }));
+        } });
         // the shell's update popup (it comes by itself when the website has a newer version, but never in tests)
         const auto updatePopup = [] (juce::Component& ed) { dynamic_cast<StSatEditor&> (ed).showUpdateNotice ("9.9.9"); };
         snap->jobs.push_back ({ [&p] { p.presets.loadPreset (0); }, "30_update_popup", 1.0f, updatePopup });
@@ -670,7 +935,9 @@ int main (int argc, char** argv)
         // processor time while it plays, as a DAW's meter shows it (options: st_load.h)
         juce::ScopedJuceInitialiser_GUI gui;
         StSatProcessor p;
-        return st::runLoadTool (p, args);
+        // "bands": three bands at rest, "splits": the same with an LFO on both crossovers
+        return st::runLoadTool (p, args, { { "bands", [&p] { p.presets.loadPreset (0); p.modMatrix.clearRoutings(); p.addBand (300.0f); p.addBand (3000.0f); } },
+                                           { "splits", [&p] { for (int i = 0; i < 2; ++i) p.modMatrix.addRouting (st::mod::SourceId::lfo (0), stsat::ids::crossover (i), 0.15f); } } });
     }
     if (args.contains ("--video"))
         return runVideoRender (argc, argv);

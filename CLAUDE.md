@@ -18,6 +18,9 @@ Plugin-specific notes:
 - UI: `Source/ui/MultibandDisplay.*` (display), `Source/ui/Panels.*` (band bar, popovers, footer), `Source/PluginEditor.*`.
   The display fills the window down to the footer; the modulation tiles float over it and fold away with the footer's
   notch (`DrawerNotch`, `StSatEditor::setModulationOpen`, kept in `uiState` as `modulationOpen`; closed by default).
+- Modulated crossovers: each is a modulation zone (`MultibandDisplay::CrossoverZone`, over its grip) that the shell's binder and trails
+  find; the display itself takes the drops. The grip stays at the parameter, the coloured line shows the split now, the bar its range.
+  Adding or removing a band moves the routings along (`StSatProcessor::remapRoutings`).
 - Verify: `StSatPluginTests` (stress), `StSatPluginTests --snapshot <dir>` (look at the PNGs), `auval -v aufx Stst StAu`.
   Website videos: `StSatPluginTests --video <dir> [scene ...]` (`tests/VideoRender.cpp`, on the shell's
   `st_shell/testing/st_video.h`): scenes drum-bus, vocal-space.

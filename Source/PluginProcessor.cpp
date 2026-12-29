@@ -370,26 +370,38 @@ void StSatProcessor::copyBand (int from, int to)
     }
 }
 
-void StSatProcessor::remapBandRoutings (const std::function<int (int)>& mapBand)
+void StSatProcessor::remapRoutings (const std::function<int (int)>& mapBand, const std::function<int (int)>& mapCrossover)
 {
     const auto routings = modMatrix.getRoutings();
     std::vector<st::mod::Routing> moved;
+    const juce::String crossoverPrefix = "xover_";   // ids::crossover
 
     for (const auto& r : routings)
     {
-        // Band parameters look like "b<n>_<suffix>"
-        if (! r.targetId.startsWithChar ('b') || ! r.targetId.containsChar ('_')) continue;
-        const int oldBand = r.targetId.substring (1).getIntValue() - 1;
-        if (! juce::isPositiveAndBelow (oldBand, kMaxBands)) continue;
-
-        const int newBand = mapBand (oldBand);
-        if (newBand == oldBand) continue;
+        juce::String target;   // empty = the routing goes
+        if (r.targetId.startsWith (crossoverPrefix))
+        {
+            const int old = r.targetId.fromFirstOccurrenceOf ("_", false, false).getIntValue() - 1;
+            if (! juce::isPositiveAndBelow (old, kMaxCrossovers)) continue;
+            const int now = mapCrossover (old);
+            if (juce::isPositiveAndBelow (now, kMaxCrossovers)) target = ids::crossover (now);
+        }
+        else
+        {
+            // Band parameters look like "b<n>_<suffix>"
+            if (! r.targetId.startsWithChar ('b') || ! r.targetId.containsChar ('_')) continue;
+            const int old = r.targetId.substring (1).getIntValue() - 1;
+            if (! juce::isPositiveAndBelow (old, kMaxBands)) continue;
+            const int now = mapBand (old);
+            if (now >= 0) target = ids::band (now, r.targetId.fromFirstOccurrenceOf ("_", false, false));
+        }
+        if (target == r.targetId) continue;
 
         modMatrix.removeRouting (r.source, r.targetId);
-        if (newBand >= 0)
+        if (target.isNotEmpty())
         {
             auto copy = r;
-            copy.targetId = ids::band (newBand, r.targetId.fromFirstOccurrenceOf ("_", false, false));
+            copy.targetId = target;
             moved.push_back (copy);
         }
     }
@@ -449,8 +461,8 @@ void StSatProcessor::addBand (float hz)
 
     setParamPlain (ids::numBands, (float) (nb + 1));
 
-    // Bands above k moved up by one; the new band k+1 starts without modulation.
-    remapBandRoutings ([k] (int b) { return b > k ? b + 1 : b; });
+    // Bands above k and crossovers from k on moved up by one; the new band k+1 and the new crossover k start without modulation.
+    remapRoutings ([k] (int b) { return b > k ? b + 1 : b; }, [k] (int i) { return i >= k ? i + 1 : i; });
 }
 
 void StSatProcessor::removeBand (int k)
@@ -468,7 +480,8 @@ void StSatProcessor::removeBand (int k)
         copyBand (b + 1, b);
 
     // Remove the crossover that formed this band's upper edge (or the lower one for the top band).
-    xo.erase (xo.begin() + juce::jmin (k, (int) xo.size() - 1));
+    const int gone = juce::jmin (k, (int) xo.size() - 1);
+    xo.erase (xo.begin() + gone);
     for (int i = 0; i < (int) xo.size(); ++i)
         setParamPlain (ids::crossover (i), xo[(size_t) i]);
 
@@ -479,7 +492,7 @@ void StSatProcessor::removeBand (int k)
 
     setParamPlain (ids::numBands, (float) (nb - 1));
 
-    remapBandRoutings ([k] (int b) { return b == k ? -1 : (b > k ? b - 1 : b); });
+    remapRoutings ([k] (int b) { return b == k ? -1 : (b > k ? b - 1 : b); }, [gone] (int i) { return i == gone ? -1 : (i > gone ? i - 1 : i); });
 }
 
 void StSatProcessor::stateRestored() {}

@@ -103,7 +103,8 @@ private:
 
     void copyBand (int from, int to);
     /** Re-targets modulation routings after bands were shifted. mapBand(old) returns the new band index or -1 to drop. */
-    void remapBandRoutings (const std::function<int (int)>& mapBand);
+    /** Moves the modulation routings of band parameters and crossovers to other bands / crossovers (-1 = remove). */
+    void remapRoutings (const std::function<int (int)>& mapBand, const std::function<int (int)>& mapCrossover);
     void setParamPlain (const juce::String& id, float plain);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (StSatProcessor)

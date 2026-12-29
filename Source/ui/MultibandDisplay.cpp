@@ -14,6 +14,55 @@ namespace
     constexpr float kLevelMin = -36.0f, kLevelMax = 24.0f;
 }
 
+//==============================================================================
+/** What st::ModulationBinder and st::ModulationTrails see of a crossover. It lies over the grip, draws nothing and lets the
+    mouse through: the display does both. Hidden while its crossover isn't in use. */
+class MultibandDisplay::CrossoverZone : public st::ParameterControl, public st::ModulationZones
+{
+public:
+    CrossoverZone (MultibandDisplay& d, int i)
+        : ParameterControl (d.proc.param (ids::crossover (i)), &d.proc.undoManager), owner (d), index (i)
+    {
+        setInterceptsMouseClicks (false, false);
+        setWantsKeyboardFocus (false);
+    }
+
+    MultibandDisplay& owner;
+    const int index;
+    Binding binding;
+    bool hint = false;
+    juce::Colour hintColour;
+
+    int getNumModulationZones() const override { return 1; }
+    juce::RangedAudioParameter* getModulationZoneParameter (int) const override { return &param; }
+    void setModulationZoneBinding (int, Binding b) override { binding = std::move (b); }
+    void setModulationZoneHint (int, bool show, juce::Colour c) override
+    {
+        if (show == hint && (! show || c == hintColour)) return;
+        hint = show;
+        if (show) hintColour = c;
+        ++owner.overlayVersion;
+        owner.repaint();
+    }
+    juce::Point<float> getModulationZoneAnchor (int) const override
+    {
+        return owner.gripBounds (index).getCentre().translated (0.0f, 12.0f) - getPosition().toFloat();
+    }
+    juce::Rectangle<float> getModulationZoneBounds (int) const override { return getLocalBounds().toFloat(); }
+
+    void showMenu()
+    {
+        showContextMenuFor (param, {}, [this] (juce::PopupMenu& m) { if (binding.addMenuItems) binding.addMenuItems (m); }, [this]
+        {
+            owner.proc.undoManager.beginNewTransaction ("Reset crossover");
+            owner.proc.setCrossoverOrdered (index, param.convertFrom0to1 (param.getDefaultValue()), true);   // stays between its neighbours
+        });
+    }
+
+private:
+    void valueChanged() override {}
+};
+
 MultibandDisplay::MultibandDisplay (StSatProcessor& p)
     : proc (p), spectrum (p)
 {
@@ -21,6 +70,11 @@ MultibandDisplay::MultibandDisplay (StSatProcessor& p)
     spectrum.setLowestShownDb (specMinDb);
     for (int i = 0; i < kMaxCrossovers; ++i)
         xoverPos[(size_t) i].snap (crossover (i));
+    for (int i = 0; i < kMaxCrossovers; ++i)
+    {
+        zones[(size_t) i] = std::make_unique<CrossoverZone> (*this, i);
+        addChildComponent (*zones[(size_t) i]);
+    }
     clock = std::make_unique<st::FrameClock> (*this, [this] (double dt) { frame (dt); });
 }
 
@@ -134,6 +188,14 @@ MultibandDisplay::Hit MultibandDisplay::hitTestAt (juce::Point<float> p) const
     if (! plot.contains (p)) return {};
     const int nb = numBands();
 
+    for (int i = 0; i < nb - 1; ++i)
+    {
+        const auto& m = xoverMod[(size_t) i];
+        if (m.active && p.x > m.lo - 5.0f && p.x < m.hi + 5.0f && std::abs (p.y - m.y) < 3.5f
+            && std::abs (p.x - xForHz (xoverPos[(size_t) i].current)) >= 5.0f)
+            return { Target::crossoverDepth, i };
+    }
+
     for (int b = 0; b < nb; ++b)
         if (handleBounds (b).expanded (4.0f).contains (p))
             return { Target::handle, b };
@@ -155,6 +217,161 @@ void MultibandDisplay::resized()
     raster.setGeometry (plot.withTrimmedTop (48.0f), minHz, maxHz, specMinDb);
     for (int b = 0; b < kMaxBands; ++b)
         handleY[(size_t) b].snap (yForDrive (proc.apvts.getRawParameterValue (ids::band (b, "level"))->load()));
+    updateZones();
+    updateCrossoverModulation();
+}
+
+//==============================================================================
+void MultibandDisplay::updateZones()
+{
+    for (int i = 0; i < kMaxCrossovers; ++i)
+    {
+        auto& z = *zones[(size_t) i];
+        const bool used = i < numBands() - 1;
+        if (used) z.setBounds (gripBounds (i).toNearestInt());
+        z.setVisible (used);
+    }
+}
+
+juce::Rectangle<float> MultibandDisplay::modulationBounds (const CrossoverModulation& m) const
+{
+    if (! m.active) return {};
+    const float top = plot.getY() + 43.0f;
+    return juce::Rectangle<float>::leftTopRightBottom (m.lo, top, m.hi, m.y + 34.0f).expanded (70.0f, 2.0f)   // the bar and the depth's text
+             .getUnion ({ m.now - 5.0f, top, 10.0f, juce::jmax (1.0f, handleBottom + 10.0f - top) });
+}
+
+/** Reads where the modulated crossovers are and repaints what moved. */
+bool MultibandDisplay::updateCrossoverModulation()
+{
+    bool changed = false;
+    float below = 0.0f;   // the split below, in Hz: the engine keeps them in order (Engine::setGlobal)
+    int row = 0;
+    for (int i = 0; i < kMaxCrossovers; ++i)
+    {
+        auto& z = *zones[(size_t) i];
+        auto& param = z.getParameter();
+        CrossoverModulation m;
+        if (i < numBands() - 1 && z.binding.display)
+        {
+            const auto d = z.binding.display (param.getValue());
+            const float now = juce::jmax (d.active ? param.convertFrom0to1 (d.current) : crossover (i), below * st::dsp::Crossover::kMinNeighbourRatio);
+            below = now;
+            if (d.active)
+            {
+                m.active = true;
+                m.lo = xForHz (param.convertFrom0to1 (d.lo));
+                m.hi = xForHz (param.convertFrom0to1 (d.hi));
+                m.now = juce::jmin (plot.getRight(), xForHz (now));
+                m.y = plot.getY() + 48.5f + 6.0f * (float) (row++ % 2);   // neighbours' bars lie side by side
+                m.colour = d.colour.isTransparent() ? st::Theme::get().modulation : d.colour;
+                const auto routed = proc.modMatrix.getRoutingsForTarget (param.getParameterID());
+                m.depthPercent = routed.empty() ? 0 : juce::roundToInt (routed.front().depth * 100.0f);
+            }
+        }
+
+        auto& old = xoverMod[(size_t) i];
+        auto moved = [] (float a, float b) { return std::abs (a - b) > 0.2f; };
+        if (m.active != old.active || m.colour != old.colour || m.depthPercent != old.depthPercent
+            || moved (m.lo, old.lo) || moved (m.hi, old.hi) || moved (m.now, old.now) || moved (m.y, old.y))
+        {
+            for (auto* s : { &old, &m })
+                if (s->active) repaint (modulationBounds (*s).getSmallestIntegerContainer());
+            old = m;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+void MultibandDisplay::drawCrossoverModulation (juce::Graphics& g)
+{
+    const auto& t = st::Theme::get();
+    for (int i = 0; i < numBands() - 1; ++i)
+    {
+        const auto& m = xoverMod[(size_t) i];
+        if (! m.active) continue;
+
+        // where the split is now
+        const float top = plot.getY() + 43.0f, bottom = juce::jmax (handleBottom + 10.0f, top + 1.0f);
+        for (const auto& [width, alpha] : { std::pair { 5.0f, 0.12f }, std::pair { 1.3f, 0.8f } })
+        {
+            juce::ColourGradient fade (m.colour.withAlpha (0.0f), 0.0f, top, m.colour.withAlpha (0.0f), 0.0f, bottom, false);
+            fade.addColour (0.12, m.colour.withAlpha (alpha));
+            fade.addColour (0.70, m.colour.withAlpha (alpha * 0.7f));
+            g.setGradientFill (fade);
+            g.fillRect (juce::Rectangle<float> (m.now - 0.5f * width, top, width, bottom - top));
+        }
+
+        // how far it goes
+        const bool on = (hover.target == Target::crossoverDepth && hover.index == i) || (drag.target == Target::crossoverDepth && drag.index == i);
+        const auto bar = juce::Rectangle<float>::leftTopRightBottom (m.lo, m.y - 1.1f, juce::jmax (m.lo + 2.2f, m.hi), m.y + 1.1f);
+        if (on)
+        {
+            g.setColour (m.colour.withAlpha (0.28f));
+            g.fillRoundedRectangle (bar.expanded (1.3f), 2.4f);
+        }
+        g.setColour (m.colour.withAlpha (on ? 1.0f : 0.8f));
+        g.fillRoundedRectangle (bar, 1.1f);
+        g.setColour (t.silkMark);
+        g.fillEllipse (juce::Rectangle<float> (4.4f, 4.4f).withCentre ({ juce::jlimit (bar.getX(), bar.getRight(), m.now), m.y }));
+
+        if (on)
+        {
+            const auto txt = "Depth " + juce::String (m.depthPercent) + "%";
+            g.setFont (st::fonts::semibold (11.5f));
+            const float w = st::fonts::stringWidth (g.getCurrentFont(), txt) + 16.0f;
+            const float x = juce::jlimit (plot.getX() + w * 0.5f + 4.0f, plot.getRight() - w * 0.5f - 4.0f, bar.getCentreX());
+            const auto bubble = juce::Rectangle<float> (w, 20.0f).withCentre ({ x, m.y + 20.0f });
+            g.setColour (t.bg1.withAlpha (0.92f));
+            g.fillRoundedRectangle (bubble, 6.0f);
+            g.setColour (juce::Colours::white.withAlpha (0.12f));
+            g.drawRoundedRectangle (bubble.reduced (0.4f), 6.0f, 0.8f);
+            g.setColour (t.text);
+            g.drawText (txt, bubble, juce::Justification::centred, false);
+        }
+    }
+}
+
+//==============================================================================
+int MultibandDisplay::crossoverForDrop (juce::Point<float> p) const
+{
+    // the whole line takes a source, with some room at its sides
+    if (p.y < plot.getY() + 43.0f || p.y > handleBottom + 24.0f) return -1;
+    int best = -1;
+    float nearest = 16.0f;
+    for (int i = 0; i < numBands() - 1; ++i)
+        if (const float d = std::abs (xForHz (xoverPos[(size_t) i].current) - p.x); d < nearest) { nearest = d; best = i; }
+    return best;
+}
+
+void MultibandDisplay::setDropTarget (int i)
+{
+    if (i == dropTarget) return;
+    dropTarget = i;
+    ++overlayVersion;
+    repaint();
+}
+
+bool MultibandDisplay::isInterestedInDragSource (const SourceDetails& d)
+{
+    int source = 0;
+    juce::Colour c;
+    return numBands() > 1 && zones[0]->binding.dropped != nullptr && st::Knob::parseModulationDrag (d.description, source, c);
+}
+
+void MultibandDisplay::itemDragEnter (const SourceDetails& d) { itemDragMove (d); }
+void MultibandDisplay::itemDragMove (const SourceDetails& d)  { setDropTarget (crossoverForDrop (d.localPosition.toFloat())); }
+void MultibandDisplay::itemDragExit (const SourceDetails&)    { setDropTarget (-1); }
+
+void MultibandDisplay::itemDropped (const SourceDetails& d)
+{
+    const int i = crossoverForDrop (d.localPosition.toFloat());
+    setDropTarget (-1);
+    int source = 0;
+    juce::Colour c;
+    if (i >= 0 && st::Knob::parseModulationDrag (d.description, source, c))
+        if (auto fn = zones[(size_t) i]->binding.dropped) fn (source);
 }
 
 void MultibandDisplay::frame (double dt)
@@ -178,7 +395,7 @@ void MultibandDisplay::frame (double dt)
 
     for (int i = 0; i < kMaxCrossovers; ++i)
     {
-        const bool on = (hover.target == Target::crossover && hover.index == i) || (drag.target == Target::crossover && drag.index == i);
+        const bool on = dropTarget == i || (hover.target == Target::crossover && hover.index == i) || (drag.target == Target::crossover && drag.index == i);
         xoverHover[(size_t) i].setTarget (on ? 1.0f : 0.0f);
         changed |= xoverHover[(size_t) i].tick (dt, 18.0f);
         xoverPos[(size_t) i].setTarget (crossover (i));
@@ -192,6 +409,9 @@ void MultibandDisplay::frame (double dt)
     sinceCheck += dt;
     const int nb = numBands();
     if (nb != lastBandCount || drag.target != Target::none) { lastBandCount = nb; changed = true; }
+
+    updateZones();
+    updateCrossoverModulation();
 
     if (onFrame) onFrame (dt);
 
@@ -231,6 +451,7 @@ void MultibandDisplay::paint (juce::Graphics& g)
 {
     drawBackdrop (g, false);
     drawSpectrum (g, false);
+    drawCrossoverModulation (g);
     overlay.draw (g, *this, getLocalBounds(), overlayVersion, [this] (juce::Graphics& p) { drawOverlay (p); });
 }
 
@@ -394,6 +615,14 @@ void MultibandDisplay::drawGrips (juce::Graphics& g)
         const auto c = gripBounds (i).getCentre();
         const auto grip = juce::Rectangle<float> (19.5f, 21.0f).withCentre (c);
 
+        // a source is being dragged: this takes it
+        const auto& zone = *zones[(size_t) i];
+        if (zone.hint)
+        {
+            g.setColour (zone.hintColour.withAlpha (dropTarget == i ? 0.45f : 0.2f));
+            g.fillRoundedRectangle (grip.expanded (5.0f), 11.0f);
+        }
+
         st::paint::softShadow (g, grip.translated (0.0f, 1.5f), 6.4f, 4.0f, 0.4f);
         g.setColour (t.bg2.interpolatedWith (t.bg4, 0.6f * a));
         g.fillRoundedRectangle (grip, 6.4f);
@@ -513,14 +742,19 @@ void MultibandDisplay::mouseMove (const juce::MouseEvent& e)
     auto h = hitTestAt (e.position);
     if (h.target != hover.target || h.index != hover.index)
     {
+        if (h.target == Target::crossoverDepth || hover.target == Target::crossoverDepth) repaint();
         hover = h;
-        setMouseCursor (h.target == Target::crossover ? juce::MouseCursor::LeftRightResizeCursor
+        setMouseCursor (h.target == Target::crossover || h.target == Target::crossoverDepth ? juce::MouseCursor::LeftRightResizeCursor
                       : h.target == Target::handle ? juce::MouseCursor::UpDownResizeCursor
                       : juce::MouseCursor::NormalCursor);
     }
 }
 
-void MultibandDisplay::mouseExit (const juce::MouseEvent&) { hover = {}; }
+void MultibandDisplay::mouseExit (const juce::MouseEvent&)
+{
+    if (hover.target == Target::crossoverDepth) repaint();
+    hover = {};
+}
 
 void MultibandDisplay::mouseDown (const juce::MouseEvent& e)
 {
@@ -529,8 +763,21 @@ void MultibandDisplay::mouseDown (const juce::MouseEvent& e)
     dragParam = nullptr;
     if (drag.target == Target::none) return;
 
-    if (drag.target == Target::crossover)
+    if (drag.target == Target::crossover || drag.target == Target::crossoverDepth)
     {
+        auto& zone = *zones[(size_t) drag.index];
+        if (e.mods.isPopupMenu()) { drag = {}; zone.showMenu(); return; }
+        if (drag.target == Target::crossoverDepth)
+        {
+            // away from the grip = more. A range to both sides is taken by either end; one to a single side ends at the depth itself.
+            const auto& m = xoverMod[(size_t) drag.index];
+            const float centre = xForHz (crossover (drag.index));
+            const bool bothSides = m.lo < centre - 1.0f && m.hi > centre + 1.0f;
+            depthSign = bothSides && (e.position.x < centre) != (m.depthPercent < 0) ? -1.0f : 1.0f;
+            depthLastX = e.position.x;
+            if (zone.binding.depthBegin) zone.binding.depthBegin();
+            return;
+        }
         proc.undoManager.beginNewTransaction ("Move crossover");
         dragParam = &proc.param (ids::crossover (drag.index));
         dragParam->beginChangeGesture();
@@ -562,6 +809,15 @@ void MultibandDisplay::mouseDown (const juce::MouseEvent& e)
 
 void MultibandDisplay::mouseDrag (const juce::MouseEvent& e)
 {
+    if (drag.target == Target::crossoverDepth)
+    {
+        const float d = depthSign * (e.position.x - depthLastX) / plot.getWidth() * (e.mods.isShiftDown() ? 0.2f : 1.0f);
+        depthLastX = e.position.x;
+        if (auto& fn = zones[(size_t) drag.index]->binding.depthDrag) fn (d);
+        updateCrossoverModulation();
+        return;
+    }
+
     if (dragParam == nullptr) return;
 
     if (drag.target == Target::crossover)

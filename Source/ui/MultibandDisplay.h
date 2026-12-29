@@ -6,8 +6,12 @@ namespace stsat
 
 /** Full-window band display: one smooth level line across the window with a pill handle per band (drag = Level),
     crossover lines with grip buttons, modulation dots, and behind them the analyser: the output in light grey and, glowing above
-    it in the bands' colours, what the saturation adds. Everything eases (selection, hover, handle motion). */
-class MultibandDisplay : public juce::Component
+    it in the bands' colours, what the saturation adds. Everything eases (selection, hover, handle motion).
+
+    Every crossover takes modulation like a knob: drop a source on its line or grip, or right-click it. The grip stays at the
+    frequency that is set; a line in the source's colour shows where the split is now, and a bar at the top how far it goes
+    (drag the bar = depth). */
+class MultibandDisplay : public juce::Component, public juce::DragAndDropTarget
 {
 public:
     explicit MultibandDisplay (StSatProcessor&);
@@ -53,6 +57,24 @@ public:
     void mouseDoubleClick (const juce::MouseEvent&) override;
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
 
+    bool isInterestedInDragSource (const SourceDetails&) override;
+    void itemDragEnter (const SourceDetails&) override;
+    void itemDragMove (const SourceDetails&) override;
+    void itemDragExit (const SourceDetails&) override;
+    void itemDropped (const SourceDetails&) override;
+
+    /** A crossover's grip (local). */
+    juce::Point<float> getCrossoverGrip (int i) const { return gripBounds (i).getCentre(); }
+    /** What the modulation of a crossover looks like now (local x; not active = nothing is routed to it). */
+    struct CrossoverModulation
+    {
+        bool active = false;
+        float lo = 0.0f, hi = 0.0f, now = 0.0f, y = 0.0f;   // the range bar's ends and height, and where the split is
+        juce::Colour colour;
+        int depthPercent = 0;
+    };
+    const CrossoverModulation& getCrossoverModulation (int i) const { return xoverMod[(size_t) i]; }
+
 private:
     StSatProcessor& proc;
     HarmonicsAnalyzer spectrum;
@@ -64,12 +86,25 @@ private:
     juce::Rectangle<float> plot;
     float handleTop = 90.0f, handleBottom = 300.0f;
 
-    enum class Target { none, crossover, handle, bandBody };
+    enum class Target { none, crossover, crossoverDepth, handle, bandBody };
     struct Hit { Target target = Target::none; int index = -1; };
     Hit hover, drag;
     float dragStartValue = 0.0f;
     juce::Point<float> dragStart;
     juce::RangedAudioParameter* dragParam = nullptr;
+
+    // modulation of the crossovers
+    class CrossoverZone;
+    std::array<std::unique_ptr<CrossoverZone>, kMaxCrossovers> zones;   // over the grips; the binder and the trails find them
+    std::array<CrossoverModulation, kMaxCrossovers> xoverMod;
+    int dropTarget = -1;                          // the crossover under a source that is being dragged
+    float depthSign = 1.0f, depthLastX = 0.0f;
+    void updateZones();
+    bool updateCrossoverModulation();
+    juce::Rectangle<float> modulationBounds (const CrossoverModulation&) const;
+    int crossoverForDrop (juce::Point<float>) const;
+    void setDropTarget (int);
+    void drawCrossoverModulation (juce::Graphics&);
 
     std::array<st::Animated, kMaxBands> handleY, hoverAmt, selectAmt;
     std::array<st::Animated, kMaxCrossovers> xoverHover, xoverPos;
