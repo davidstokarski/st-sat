@@ -680,6 +680,80 @@ static void testDisplayGestures()
     near (split(), 1000.0f * std::pow (1000.0f, 0.005f), 1.0f, "the wheel over a crossover");
 }
 
+/** What ends a drag in an odd way: the wheel while the button is down, the window closing. And two drags at once are two steps. */
+static void testInterruptedGestures()
+{
+    using namespace stsat;
+    struct Gestures : juce::AudioProcessorParameter::Listener
+    {
+        explicit Gestures (juce::AudioProcessorParameter& q) : p (q) { p.addListener (this); }
+        ~Gestures() override { p.removeListener (this); }
+        void parameterValueChanged (int, float) override {}
+        void parameterGestureChanged (int, bool starts) override { open += starts ? 1 : -1; most = juce::jmax (most, open); }
+        juce::AudioProcessorParameter& p;
+        int open = 0, most = 0;
+    };
+    StSatProcessor p;
+    setParam (p, ids::numBands, 2.0f);
+    setParam (p, ids::crossover (0), 1000.0f);
+    auto& level = p.bandParam (0, "level");
+    auto& split = p.param (ids::crossover (0));
+    auto plain = [] (juce::RangedAudioParameter& q) { return q.convertFrom0to1 (q.getValue()); };
+    std::unique_ptr<juce::AudioProcessorEditor> ed;
+    auto open = [&]() -> MultibandDisplay&
+    {
+        ed.reset (p.createEditor());
+        ed->setSize (StSatEditor::designWidth, StSatEditor::designHeight);
+        auto& d = *findChild<MultibandDisplay> (*ed);
+        for (int i = 0; i < 60; ++i) d.advanceFrame (1.0 / 60.0);
+        return d;
+    };
+    auto event = [&ed] (juce::Point<float> at) { return st::testing::mouseEvent (*findChild<MultibandDisplay> (*ed), at); };
+    const juce::Point<float> area { 80.0f, 70.0f };
+    auto* d = &open();
+    {
+        Gestures g (level);
+        d->mouseDown (event (area));
+        juce::MouseWheelDetails w {};
+        w.deltaY = 0.234f;
+        d->mouseWheelMove (event (area), w);
+        check (g.most == 1 && g.open == 1 && std::abs (plain (level)) < 0.01f, "the wheel does nothing while a band is dragged");
+        d->mouseUp (event (area));
+        check (g.open == 0, "and the drag ends as ever");
+    }
+
+    p.apvts.copyState();
+    p.undoManager.clearUndoHistory();
+    const auto grip = d->getCrossoverGrip (0);
+    d->mouseDown (event (area));
+    d->mouseDrag (event (area.translated (0.0f, -30.0f)));
+    d->mouseUp (event (area.translated (0.0f, -30.0f)));
+    d->mouseDown (event (grip));
+    d->mouseDrag (event (grip.translated (60.0f, 0.0f)));
+    d->mouseUp (event (grip.translated (60.0f, 0.0f)));
+    p.undoLastStep();
+    check (std::abs (plain (split) - 1000.0f) < 1.0f && std::abs (plain (level) - 3.0f) < 0.02f, "a crossover moved right after a band's level is a step of its own");
+    for (auto* q : { &level, &split })
+    {
+        d = &open();
+        Gestures g (*q);
+        const auto at = q == &level ? area : d->getCrossoverGrip (0);
+        d->mouseDown (event (at));
+        d->mouseDrag (event (at.translated (20.0f, -20.0f)));
+        const bool was = g.open == 1;
+        ed.reset();
+        check (was && g.open == 0, "the window closes in the middle of a drag: the host hears its end, " + q->getName (48));
+    }
+
+    open();
+    for (auto* c : findChild<FooterBar> (*ed)->getChildren())
+        if (auto* chip = dynamic_cast<st::ToggleChip*> (c); chip != nullptr && chip->getParameter().getParameterID() == ids::delta)
+            chip->mouseDown (st::testing::mouseEvent (*chip, { 20.0f, 10.0f }));
+    const bool heard = p.param (ids::delta).getValue() > 0.5f;
+    ed.reset();
+    check (heard && p.param (ids::delta).getValue() < 0.5f, "... and Delta that was held is off again");
+}
+
 /** LFOs, envelopes and macros on In, Mix, Out and Pan, as the footer's numbers take them. */
 static void testFooterModulation()
 {
@@ -843,6 +917,7 @@ static int runTests()
     testCrossoverModulation();
     testFooterModulation();
     testDisplayGestures();
+    testInterruptedGestures();
 
     // ---- State round trip
     juce::MemoryBlock state;

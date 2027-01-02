@@ -94,6 +94,7 @@ private:
     st::ValueDrag valueDrag;         // a band's open area and a modulation depth are turned
     st::WheelTurn wheel;
     juce::RangedAudioParameter* dragParam = nullptr;
+    void endDrag();
 
     // modulation of the crossovers
     class CrossoverZone;

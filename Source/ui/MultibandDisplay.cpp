@@ -78,7 +78,7 @@ MultibandDisplay::MultibandDisplay (StSatProcessor& p)
     clock = std::make_unique<st::FrameClock> (*this, [this] (double dt) { frame (dt); });
 }
 
-MultibandDisplay::~MultibandDisplay() = default;
+MultibandDisplay::~MultibandDisplay() { endDrag(); }
 
 void MultibandDisplay::setAnalyzerMode (AnalyzerMode m)
 {
@@ -836,10 +836,19 @@ void MultibandDisplay::mouseDrag (const juce::MouseEvent& e)
 
 void MultibandDisplay::mouseUp (const juce::MouseEvent& e)
 {
-    if (dragParam != nullptr) dragParam->endChangeGesture();
-    dragParam = nullptr;
-    drag = {};
+    endDrag();
     valueDrag.end (e);
+}
+
+/** Also when the window closes in the middle of one. */
+void MultibandDisplay::endDrag()
+{
+    drag = {};
+    if (auto* p = std::exchange (dragParam, nullptr))
+    {
+        p->endChangeGesture();
+        st::StateUndoManager::takeValuesOf (&proc.undoManager);      // what comes next is another step
+    }
 }
 
 void MultibandDisplay::mouseDoubleClick (const juce::MouseEvent& e)
@@ -865,6 +874,7 @@ void MultibandDisplay::mouseDoubleClick (const juce::MouseEvent& e)
 void MultibandDisplay::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
 {
     const auto h = hitTestAt (e.position);
+    if (drag.target != Target::none) return;
     if (h.target == Target::bandBody || h.target == Target::handle)
         wheel.turn (proc.bandParam (h.index, "level"), &proc.undoManager, e, w);
     else if (h.target == Target::crossover)
