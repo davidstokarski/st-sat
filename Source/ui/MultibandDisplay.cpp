@@ -879,17 +879,19 @@ void MultibandDisplay::endDrag()
 
 void MultibandDisplay::mouseDoubleClick (const juce::MouseEvent& e)
 {
+    // (the second of two quick resets may find an open area: what was there has moved away)
+    if (e.mods.isAnyModifierKeyDown() || e.mods.isPopupMenu()) return;
     const auto h = hitTestAt (e.position);
 
     if (h.target == Target::handle)
     {
-        if (onTypeLevel && ! e.mods.isAnyModifierKeyDown()) onTypeLevel (h.index);
+        if (onTypeLevel) onTypeLevel (h.index);
         return;
     }
 
     if (h.target == Target::crossover)
     {
-        if (! e.mods.isAnyModifierKeyDown() && ! e.mods.isPopupMenu()) typeCrossover (h.index);
+        typeCrossover (h.index);
         return;
     }
 
@@ -908,7 +910,9 @@ void MultibandDisplay::typeCrossover (int i)
     if (i >= numBands() - 1) return;
     auto& param = zones[(size_t) i]->getParameter();
     typed = i;
-    entry = &valueEntry.open (*this, bubbleBounds (i, 72.0f).toNearestInt(), param.getText (param.getValue(), 32), [this, i] (const juce::String& text)
+    const auto area = bubbleBounds (i, 72.0f).toNearestInt();
+    if (onFieldOpens) onFieldOpens (area);
+    entry = &valueEntry.open (*this, area, param.getText (param.getValue(), 32), [this, i] (const juce::String& text)
     {
         auto& zone = *zones[(size_t) i];
         if (const auto v = st::params::readValue (zone.getParameter(), text)) zone.setHz (zone.getParameter().convertFrom0to1 (*v));

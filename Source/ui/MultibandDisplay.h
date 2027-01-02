@@ -23,6 +23,8 @@ public:
     std::function<void (int band)> onTypeLevel;
     /** Right-click on a band's handle: the menu of its level. The band is selected by then. */
     std::function<void (const juce::MouseEvent&)> onLevelMenu;
+    /** A crossover is about to be typed, in a field there. */
+    std::function<void (juce::Rectangle<int>)> onFieldOpens;
     void setSelectedBand (int b) { selected = b; }
     int getSelectedBand() const noexcept { return selected; }
 

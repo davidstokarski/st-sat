@@ -32,6 +32,11 @@ StSatEditor::StSatEditor (StSatProcessor& p)
     display.onBandSelected = [this] (int b) { selectBand (b); };
     display.onTypeLevel = [this] (int b) { selectBand (b); bandPanel->typeLevel(); };
     display.onLevelMenu = [this] (const juce::MouseEvent& e) { bandPanel->showLevelMenu (e); };
+    display.onFieldOpens = [this] (juce::Rectangle<int> area)
+    {
+        // a crossover can be taken above a popover that covers its grip
+        if (popover != nullptr && popover->getBounds().reduced (st::Popover::margin).intersects (area)) closePopover();
+    };
     display.onFrame = [this] (double dt) { animate (dt); };
 
     footer.onAnalyzerModeChanged = [this] (int m)

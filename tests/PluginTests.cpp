@@ -758,6 +758,36 @@ static void testHandlesAnswer()
     check (st::testing::openField (d) == nullptr && split (0) > 520.0f, "a drag that begins with the third press of a triple click moves the crossover");
     d.mouseUp (st::testing::mouseEvent (d, grip.translated (30.0f, 0.0f), 3));
 
+    // what a reset moves away leaves an open area under the pointer: the second of two quick ones adds no band there
+    for (const int mod : { (int) M::commandModifier, (int) M::altModifier })
+        for (const bool handle : { false, true })
+        {
+            put (500.0f, 4000.0f);
+            for (int b = 0; b < 3; ++b) setParam (p, ids::band (b, "level"), 20.0f);
+            settle();
+            const auto at = handle ? juce::Point<float> (d.getBandCentreX (1), d.getCrossoverGrip (0).y) : d.getCrossoverGrip (0).withY (70.0f);
+            st::testing::click (d, at, mod);
+            settle();
+            const auto second = st::testing::mouseEvent (d, at, 2, mod);
+            d.mouseDown (second);
+            d.mouseUp (second);
+            d.mouseDoubleClick (second);
+            check (p.getNumBands() == 3 && std::abs (handle ? p.apvts.getRawParameterValue (ids::band (1, "level"))->load() : split (0) - first) < 0.5f,
+                   juce::String ("two quick resets of a ") + (handle ? "level" : "crossover") + " add no band: " + juce::String (p.getNumBands()));
+        }
+
+    // a popover that covers the grip makes way for the field, one beside it stays
+    for (const bool covered : { true, false })
+    {
+        put (500.0f, 4000.0f);
+        for (int b = 0; b < 3; ++b) setParam (p, ids::band (b, "level"), -36.0f);
+        d.onBandSelected (1);
+        findChild<FloatingBandPanel> (*ed)->onDynamicsDetail();
+        settle();
+        st::testing::doubleClick (d, d.getCrossoverGrip (covered ? 0 : 1).withY (70.0f));
+        check (st::testing::openField (d) != nullptr && (findChild<DynamicsPopover> (*ed) == nullptr) == covered, covered ? "a popover makes way for the field" : "a popover beside the field stays");
+    }
+
     // the menu that changes the latency leaves the wheel alone, the one beside it does not
     for (auto* c : findChild<FooterBar> (*ed)->getChildren())
         if (auto* menu = dynamic_cast<st::Dropdown*> (c))
