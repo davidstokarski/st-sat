@@ -680,6 +680,135 @@ static void testDisplayGestures()
     near (split(), 1000.0f * std::pow (1000.0f, 0.005f), 1.0f, "the wheel over a crossover");
 }
 
+/** The wheel as it comes from the system, through the window. After every event JUCE reports the resting mouse once more, and what
+    is turned moves away from under it: all notches still reach what they began on, and nothing else. */
+static void testWheelAtRest()
+{
+    using namespace stsat;
+    StSatProcessor p;
+    setParam (p, ids::numBands, 3.0f);
+    p.uiState.setProperty ("selectedBand", 2, nullptr);
+    std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
+    ed->setSize (StSatEditor::designWidth, StSatEditor::designHeight);
+    ed->setVisible (true);
+    ed->addToDesktop (juce::ComponentPeer::windowIsTemporary);
+    auto& d = *findChild<MultibandDisplay> (*ed);
+    constexpr auto mouse = juce::MouseInputSource::InputSourceType::mouse;
+    auto settle = [&d] (int frames = 90) { for (int i = 0; i < frames; ++i) d.advanceFrame (1.0 / 60.0); };
+    auto turn = [&] (juce::Point<float> at, int notches, int mods = 0, bool up = true)
+    {
+        const juce::ScopedValueSetter<juce::ModifierKeys> keys (juce::ModifierKeys::currentModifiers, juce::ModifierKeys (mods));
+        const auto place = ed->getLocalPoint (&d, at);
+        for (int i = 0; i < notches; ++i)
+        {
+            const auto shaken = place.translated ((float) (i % 3) - 1.0f, 0.0f);           // a hand is never quite still
+            ed->getPeer()->handleMouseWheel (mouse, shaken, juce::Time::currentTimeMillis(), { 0.0f, up ? 0.25f : -0.25f, false, false, false });
+            st::pumpMessages (0.002);
+            settle (4);
+        }
+    };
+    auto moveTo = [&] (juce::Point<float> from, juce::Point<float> to)                      // pixel by pixel
+    {
+        const int steps = (int) std::ceil (from.getDistanceFrom (to));
+        for (int i = 1; i <= steps; ++i)
+            ed->getPeer()->handleMouseEvent (mouse, ed->getLocalPoint (&d, from + (to - from) * ((float) i / (float) steps)), {}, 0.0f, 0.0f, juce::Time::currentTimeMillis());
+    };
+    auto value = [&p] (const juce::String& id) { return p.apvts.getRawParameterValue (id)->load(); };
+    auto all = [&p] { std::vector<float> v; for (auto* q : p.getParameters()) v.push_back (q->getValue()); return v; };
+    auto split = [&] (float one, float two) { setParam (p, ids::crossover (0), one); setParam (p, ids::crossover (1), two); st::WheelTurn::endAny(); settle(); };
+    auto only = [&] (const std::vector<float>& before, const juce::String& id, float expected, const juce::String& what)
+    {
+        juce::String others;
+        for (int i = 0; i < p.getParameters().size(); ++i)
+            if (auto* q = dynamic_cast<juce::AudioProcessorParameterWithID*> (p.getParameters()[i]); q->getParameterID() != id && ! juce::exactlyEqual (q->getValue(), before[(size_t) i]))
+                others << ", also " << q->getParameterID();
+        check (std::abs (value (id) - expected) < 0.012f + 0.003f * std::abs (expected) && others.isEmpty(),
+               what + ": " + id + " is " + juce::String (value (id), 2) + ", expected " + juce::String (expected, 2) + others);
+    };
+    const auto up = [] (float hz, float notches) { return hz * std::pow (1000.0f, 0.005f * notches); };
+
+    using M = juce::ModifierKeys;
+    for (auto [mods, size, name] : { std::tuple { 0, 1.0f, "" }, { (int) M::shiftModifier, 0.25f, " with Shift" }, { (int) M::commandModifier, 1.0f, " with Cmd" }, { (int) M::altModifier, 1.0f, " with Alt" } })
+    {
+        // a narrow band's handle reaches over its neighbour: once it has moved away, a crossover and another band are there
+        split (300.0f, 420.0f);
+        auto before = all();
+        turn ({ d.getBandCentreX (1) - 29.0f, d.getCrossoverGrip (0).y }, 60, mods);
+        only (before, ids::band (1, "level"), 12.0f * size, juce::String ("60 notches over a handle") + name);
+        setParam (p, ids::band (1, "level"), 0.0f);
+
+        // a crossover: by its grip, by its line above and beside the band panel
+        for (float y : { 0.0f, 70.0f, 560.0f })
+        {
+            split (40.0f, 3000.0f);
+            before = all();
+            const auto grip = d.getCrossoverGrip (0);
+            turn (y > 0.0f ? grip.withY (y) : grip, 60, mods);
+            only (before, ids::crossover (0), up (40.0f, 60.0f * size), "60 notches over a crossover at " + juce::String (y) + name);
+        }
+    }
+
+    // the pointer goes to another handle: that one turns at once, however it got there
+    split (300.0f, 3000.0f);
+    turn (d.getCrossoverGrip (0), 3);
+    auto before = all();
+    turn (d.getCrossoverGrip (1), 1);
+    only (before, ids::crossover (1), up (3000.0f, 1.0f), "the next crossover takes the wheel at once");
+    for (float inside : { 2.0f, 15.0f })        // of the 16 px of a grip and its margin
+    {
+        split (300.0f, 3000.0f);
+        const auto first = d.getCrossoverGrip (0), second = d.getCrossoverGrip (1);
+        turn (first, 3);
+        moveTo (first, second.translated (-16.0f + inside, 0.0f));
+        before = all();
+        turn (second.translated (-15.0f + inside, 0.0f), 1);
+        only (before, ids::crossover (1), up (3000.0f, 1.0f), "and when the pointer comes " + juce::String (inside) + " px far over it");
+    }
+    split (300.0f, 3000.0f);
+    turn (d.getCrossoverGrip (1), 3);
+    before = all();
+    turn ({ 60.0f, 70.0f }, 1);
+    only (before, ids::band (0, "level"), 0.2f, "so does a band");
+    setParam (p, ids::band (0, "level"), 0.0f);
+
+    // a modulated crossover: its range lies over the line, and comes under the pointer as the line goes
+    p.modMatrix.addRouting (st::mod::SourceId::lfo (0), ids::crossover (0), 0.5f);
+    p.modMatrix.dispatchPendingMessages();
+    split (300.0f, 3000.0f);
+    before = all();
+    const auto& m = d.getCrossoverModulation (0);
+    check (m.active, "the crossover shows its modulation");
+    turn ({ d.getCrossoverGrip (0).x, m.y }, 30);
+    only (before, ids::crossover (0), up (300.0f, 30.0f), "30 notches over a modulated crossover, at its range");
+    p.modMatrix.removeRouting (st::mod::SourceId::lfo (0), ids::crossover (0));
+    p.modMatrix.dispatchPendingMessages();
+
+    // the band panel follows its band, but not under a pointer that turns
+    setParam (p, ids::numBands, 2.0f);
+    st::pumpMessages (0.05);
+    for (float from : { 170.0f, 5000.0f })
+    {
+        d.onBandSelected (from > 1000.0f ? 0 : 1);
+        split (from, 12000.0f);
+        auto& panel = *findChild<FloatingBandPanel> (*ed);
+        const float x = d.getCrossoverGrip (0).x, y = (float) panel.getBounds().getCentreY();
+        check (! panel.getBounds().contains ((int) x, (int) y), "the crossover is free beside the panel at " + juce::String (from));
+        before = all();
+        turn ({ x, y }, 60, 0, from > 1000.0f);
+        only (before, ids::crossover (0), juce::jlimit (20.0f, 20000.0f, up (from, from > 1000.0f ? 60.0f : -60.0f)), "60 notches beside the band panel");
+    }
+
+    // the rings of the tone curve
+    split (1000.0f, 12000.0f);
+    auto& tone = *findChild<st::ToneCurve> (*ed);
+    const auto id = dynamic_cast<juce::AudioProcessorParameterWithID&> (tone.getPoint (1).getParameter()).getParameterID();
+    before = all();
+    const float was = value (id);
+    turn (d.getLocalPoint (&tone, tone.getPointPosition (1)), 30);
+    only (before, id, was + 6.0f, "30 notches over a ring of the tone curve");
+    ed->removeFromDesktop();
+}
+
 /** What ends a drag in an odd way: the wheel while the button is down, the window closing. And two drags at once are two steps. */
 static void testInterruptedGestures()
 {
@@ -752,6 +881,37 @@ static void testInterruptedGestures()
     const bool heard = p.param (ids::delta).getValue() > 0.5f;
     ed.reset();
     check (heard && p.param (ids::delta).getValue() < 0.5f, "... and Delta that was held is off again");
+
+    // a band is removed a message after the press
+    for (bool closes : { true, false })
+    {
+        open();
+        findChild<FloatingBandPanel> (*ed)->onRemoveBand();
+        if (closes) ed.reset();
+        st::pumpMessages (0.1);
+        check (p.getNumBands() == (closes ? 2 : 1), closes ? "the window closes before a band is removed: nothing happens" : "the button removes a band");
+    }
+
+    // a level that is still being typed counts before the drag that ends it
+    d = &open();
+    level.setValueNotifyingHost (level.convertTo0to1 (0.0f));
+    for (int i = 0; i < 60; ++i) d->advanceFrame (1.0 / 60.0);
+    p.apvts.copyState();
+    p.undoManager.clearUndoHistory();
+    d->onTypeLevel (0);
+    std::function<juce::TextEditor* (juce::Component&)> find = [&find] (juce::Component& c) -> juce::TextEditor*
+    {
+        if (auto* field = st::testing::openField (c)) return field;
+        for (auto* child : c.getChildren()) if (auto* field = find (*child)) return field;
+        return nullptr;
+    };
+    auto* field = find (*findChild<FloatingBandPanel> (*ed));
+    check (field != nullptr, "the level's text field opens");
+    if (field != nullptr) field->setText ("6", false);
+    d->mouseDown (event (area));
+    d->mouseDrag (event (area.translated (0.0f, -30.0f)));
+    d->mouseUp (event (area.translated (0.0f, -30.0f)));
+    check (std::abs (plain (level) - 9.0f) < 0.02f && p.undoManager.getUndoDescriptions().size() == 2, "a typed level, then a drag from there: " + juce::String (plain (level)));
 }
 
 /** LFOs, envelopes and macros on In, Mix, Out and Pan, as the footer's numbers take them. */
@@ -944,6 +1104,7 @@ static int runTests()
     testFooterModulation();
     testDisplayGestures();
     testInterruptedGestures();
+    testWheelAtRest();
 
     // ---- State round trip
     juce::MemoryBlock state;

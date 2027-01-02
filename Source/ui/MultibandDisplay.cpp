@@ -408,6 +408,7 @@ void MultibandDisplay::frame (double dt)
     // State that isn't animated (band count, styles, bypass, modulation dots) is looked at four times a second.
     sinceCheck += dt;
     const int nb = numBands();
+    if (nb != lastBandCount) st::WheelTurn::endAny();       // its band or crossover may be another one now
     if (nb != lastBandCount || drag.target != Target::none) { lastBandCount = nb; changed = true; }
 
     updateZones();
@@ -737,9 +738,16 @@ void MultibandDisplay::drawModDots (juce::Graphics& g)
 }
 
 //==============================================================================
+/** What the wheel is turning, as long as the pointer rests, or else what is under it. */
+MultibandDisplay::Hit MultibandDisplay::turnedOrAt (const juce::MouseEvent& e)
+{
+    if (! wheel.goesOn (e)) { turned = hitTestAt (e.position); turnedAtY = e.position.y; }
+    return turned;
+}
+
 void MultibandDisplay::mouseMove (const juce::MouseEvent& e)
 {
-    auto h = hitTestAt (e.position);
+    const auto h = turnedOrAt (e);
     if (h.target != hover.target || h.index != hover.index)
     {
         if (h.target == Target::crossoverDepth || hover.target == Target::crossoverDepth) repaint();
@@ -758,6 +766,8 @@ void MultibandDisplay::mouseExit (const juce::MouseEvent&)
 
 void MultibandDisplay::mouseDown (const juce::MouseEvent& e)
 {
+    if (e.getNumberOfClicks() < 3) st::ValueEntry::closeAny();     // a level that is still being typed comes before this
+    st::WheelTurn::endAny();
     drag = hitTestAt (e.position);
     trail.begin (e);
     dragParam = nullptr;
@@ -873,8 +883,8 @@ void MultibandDisplay::mouseDoubleClick (const juce::MouseEvent& e)
 
 void MultibandDisplay::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
 {
-    const auto h = hitTestAt (e.position);
     if (drag.target != Target::none) return;
+    const auto h = turnedOrAt (e);
     if (h.target == Target::bandBody || h.target == Target::handle)
         wheel.turn (proc.bandParam (h.index, "level"), &proc.undoManager, e, w);
     else if (h.target == Target::crossover)

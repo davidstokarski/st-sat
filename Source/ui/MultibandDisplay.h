@@ -42,6 +42,9 @@ public:
         an editor can fill its background with this so both match exactly. */
     static void paintBackdrop (juce::Graphics&, juce::Rectangle<float> window);
 
+    /** True while the wheel turns something here and the pointer rests below `y`: what would slide under it has to wait. */
+    bool isTurnedBelow (float y) const noexcept { return wheel.isOn() && turnedAtY > y; }
+
     /** One frame of motion (the display's own clock calls it; public for tests). */
     void advanceFrame (double dt) { frame (dt); }
     /** Tests only: draw everything anew next time. */
@@ -88,7 +91,8 @@ private:
 
     enum class Target { none, crossover, crossoverDepth, handle, bandBody };
     struct Hit { Target target = Target::none; int index = -1; };
-    Hit hover, drag;
+    Hit hover, drag, turned;         // turned: by the wheel, which takes a handle away from under the pointer
+    float turnedAtY = 0.0f;
     float dragStartValue = 0.0f;
     st::PointerTrail trail;          // a handle or crossover follows the pointer
     st::ValueDrag valueDrag;         // a band's open area and a modulation depth are turned
@@ -136,6 +140,7 @@ private:
     juce::Rectangle<float> gripBounds (int i) const;
 
     Hit hitTestAt (juce::Point<float>) const;
+    Hit turnedOrAt (const juce::MouseEvent&);
     void frame (double dt);
 
     /** Half the width over which the level line passes from one band's level to the next at crossover i. */

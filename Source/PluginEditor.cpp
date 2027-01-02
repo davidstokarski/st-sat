@@ -102,8 +102,10 @@ void StSatEditor::selectBand (int b, bool animateChange, bool force)
     bandPanel->onSpaceDetail = [this] { togglePopover (PopoverKind::space); };
     bandPanel->onRemoveBand = [this]
     {
-        const int band = selectedBand;
-        juce::MessageManager::callAsync ([this, band] { proc.removeBand (band); });
+        juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<StSatEditor> (this), band = selectedBand]
+        {
+            if (safe != nullptr) safe->proc.removeBand (band);
+        });
     };
     getContent().addAndMakeVisible (*bandPanel);
     header.toFront (false);
@@ -209,7 +211,8 @@ void StSatEditor::animate (double dt)
     }
     notch.update (dt, modOpen.current);
 
-    panelX.setTarget (targetPanelX());
+    // (it must not slide under a pointer that rests on a crossover while the wheel turns that)
+    if (! display.isTurnedBelow (popover != nullptr ? 0.0f : (float) panelY())) panelX.setTarget (targetPanelX());
     panelX.tick (dt, 11.0f);
     panelFade.setTarget (1.0f);
     panelFade.tick (dt, 14.0f);
