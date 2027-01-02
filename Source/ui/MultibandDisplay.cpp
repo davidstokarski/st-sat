@@ -759,7 +759,7 @@ void MultibandDisplay::mouseExit (const juce::MouseEvent&)
 void MultibandDisplay::mouseDown (const juce::MouseEvent& e)
 {
     drag = hitTestAt (e.position);
-    dragStart = e.position;
+    trail.begin (e);
     dragParam = nullptr;
     if (drag.target == Target::none) return;
 
@@ -774,12 +774,13 @@ void MultibandDisplay::mouseDown (const juce::MouseEvent& e)
             const float centre = xForHz (crossover (drag.index));
             const bool bothSides = m.lo < centre - 1.0f && m.hi > centre + 1.0f;
             depthSign = bothSides && (e.position.x < centre) != (m.depthPercent < 0) ? -1.0f : 1.0f;
-            depthLastX = e.position.x;
+            valueDrag.begin (*this, e, 0.5f, plot.getWidth(), st::ValueDrag::Axis::horizontal, false);
             if (zone.binding.depthBegin) zone.binding.depthBegin();
             return;
         }
         proc.undoManager.beginNewTransaction ("Move crossover");
         dragParam = &proc.param (ids::crossover (drag.index));
+        dragStartValue = crossover (drag.index);
         dragParam->beginChangeGesture();
         return;
     }
@@ -805,45 +806,40 @@ void MultibandDisplay::mouseDown (const juce::MouseEvent& e)
     dragParam = &proc.bandParam (drag.index, "level");
     dragStartValue = dragParam->convertFrom0to1 (dragParam->getValue());
     dragParam->beginChangeGesture();
+    if (drag.target == Target::bandBody) valueDrag.begin (*this, e, dragParam->getValue(), st::feel::pixelsFor (*dragParam));
 }
 
 void MultibandDisplay::mouseDrag (const juce::MouseEvent& e)
 {
     if (drag.target == Target::crossoverDepth)
     {
-        const float d = depthSign * (e.position.x - depthLastX) / plot.getWidth() * (e.mods.isShiftDown() ? 0.2f : 1.0f);
-        depthLastX = e.position.x;
-        if (auto& fn = zones[(size_t) drag.index]->binding.depthDrag) fn (d);
+        valueDrag.move (e);
+        if (auto& fn = zones[(size_t) drag.index]->binding.depthDrag) fn (depthSign * valueDrag.getLastStep());
         updateCrossoverModulation();
         return;
     }
 
     if (dragParam == nullptr) return;
 
-    if (drag.target == Target::crossover)
+    if (drag.target == Target::bandBody)
     {
-        proc.setCrossoverOrdered (drag.index, hzForX (e.position.x), false);
+        dragParam->setValueNotifyingHost (valueDrag.move (e));
         return;
     }
 
-    float db;
-    if (drag.target == Target::handle)
-    {
-        const float startY = yForDrive (dragStartValue);
-        const float scale = e.mods.isShiftDown() ? 0.2f : 1.0f;
-        db = driveForY (startY + (e.position.y - dragStart.y) * scale);
-    }
+    const auto way = trail.move (e);
+    if (drag.target == Target::crossover)
+        proc.setCrossoverOrdered (drag.index, hzForX (xForHz (dragStartValue) + way.x), false);
     else
-        db = dragStartValue + (dragStart.y - e.position.y) * (e.mods.isShiftDown() ? 0.04f : 0.2f);
-
-    dragParam->setValueNotifyingHost (dragParam->convertTo0to1 (juce::jlimit (kLevelMin, kLevelMax, db)));
+        dragParam->setValueNotifyingHost (dragParam->convertTo0to1 (driveForY (yForDrive (dragStartValue) + way.y)));
 }
 
-void MultibandDisplay::mouseUp (const juce::MouseEvent&)
+void MultibandDisplay::mouseUp (const juce::MouseEvent& e)
 {
     if (dragParam != nullptr) dragParam->endChangeGesture();
     dragParam = nullptr;
     drag = {};
+    valueDrag.end (e);
 }
 
 void MultibandDisplay::mouseDoubleClick (const juce::MouseEvent& e)
@@ -869,14 +865,15 @@ void MultibandDisplay::mouseDoubleClick (const juce::MouseEvent& e)
 void MultibandDisplay::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
 {
     const auto h = hitTestAt (e.position);
-    if (h.target != Target::bandBody && h.target != Target::handle) return;
-
-    auto& p = proc.bandParam (h.index, "level");
-    const float dy = std::abs (w.deltaY) > std::abs (w.deltaX) ? w.deltaY : -w.deltaX;
-    const float db = p.convertFrom0to1 (p.getValue()) + dy * (e.mods.isShiftDown() ? 0.5f : 3.0f) * (w.isReversed ? -1.0f : 1.0f);
-    p.beginChangeGesture();
-    p.setValueNotifyingHost (p.convertTo0to1 (juce::jlimit (kLevelMin, kLevelMax, db)));
-    p.endChangeGesture();
+    if (h.target == Target::bandBody || h.target == Target::handle)
+        wheel.turn (proc.bandParam (h.index, "level"), &proc.undoManager, e, w);
+    else if (h.target == Target::crossover)
+    {
+        const float steps = st::feel::wheelSteps (e, w);
+        if (juce::exactlyEqual (steps, 0.0f)) return;
+        if (wheel.begins (zones[(size_t) h.index].get())) proc.undoManager.beginNewTransaction ("Move crossover");
+        proc.setCrossoverOrdered (h.index, crossover (h.index) * std::pow (maxHz / minHz, steps * st::feel::wheelStep), true);
+    }
 }
 
 } // namespace stsat

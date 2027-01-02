@@ -90,7 +90,9 @@ private:
     struct Hit { Target target = Target::none; int index = -1; };
     Hit hover, drag;
     float dragStartValue = 0.0f;
-    juce::Point<float> dragStart;
+    st::PointerTrail trail;          // a handle or crossover follows the pointer
+    st::ValueDrag valueDrag;         // a band's open area and a modulation depth are turned
+    st::WheelTurn wheel;
     juce::RangedAudioParameter* dragParam = nullptr;
 
     // modulation of the crossovers
@@ -98,7 +100,7 @@ private:
     std::array<std::unique_ptr<CrossoverZone>, kMaxCrossovers> zones;   // over the grips; the binder and the trails find them
     std::array<CrossoverModulation, kMaxCrossovers> xoverMod;
     int dropTarget = -1;                          // the crossover under a source that is being dragged
-    float depthSign = 1.0f, depthLastX = 0.0f;
+    float depthSign = 1.0f;
     void updateZones();
     bool updateCrossoverModulation();
     juce::Rectangle<float> modulationBounds (const CrossoverModulation&) const;
