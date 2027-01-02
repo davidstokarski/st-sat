@@ -23,6 +23,7 @@ Plugin-specific notes:
   Adding or removing a band moves the routings along (`StSatProcessor::remapRoutings`).
 - In, Mix, Out and Pan in the footer are `st::NumberBox`es, which take modulation by themselves (bar and dot below the number, trails
   down from the tiles).
+  While Mix is modulated (`GlobalSettings::mixMoves`) its dry side stays the split's sum at 0 %; only Mix set to 0 % and Bypass play the plain input.
 - Delta (`delta`, kept by presets and A / B): `Engine` subtracts `cleanSum`, the bands before they are processed (`BandProcessor::addInputTo`),
   at the global mix stage. With Delta off nothing of it runs and the sound is bit for bit what it was; keep it that way.
 - Mouse: handles and crossovers follow the pointer (`st::PointerTrail`), a band's open area, a depth bar and the wheel use the shell's speeds
