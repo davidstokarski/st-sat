@@ -454,11 +454,315 @@ static void testCrossoverModulation()
     }
 }
 
+/** Delta: what the bands add or take away, and nothing else. */
+static void testDelta()
+{
+    using namespace stsat;
+    constexpr int block = 256, length = 96;
+    constexpr double sr = 48000.0;
+
+    // noise and a low tone; the last half of it counts
+    auto render = [] (Engine& e, int from, int blocks, std::vector<float>& out)
+    {
+        juce::AudioBuffer<float> buf (2, block);
+        for (int b = from; b < from + blocks; ++b)
+        {
+            juce::Random rng (b);
+            for (int i = 0; i < block; ++i)
+                for (int c = 0; c < 2; ++c)
+                    buf.setSample (c, i, 0.2f * (rng.nextFloat() - 0.5f) + (c == 0 ? 0.3f : 0.2f) * (float) std::sin (0.02 * (double) (b * block + i)));
+            e.process (buf, block);
+            for (int c = 0; c < 2; ++c) out.insert (out.end(), buf.getReadPointer (c), buf.getReadPointer (c) + block);
+        }
+    };
+    struct Setup { Engine::GlobalSettings global; std::array<BandSettings, kMaxBands> bands; };
+    auto start = [] (const Setup& s)
+    {
+        auto e = std::make_unique<Engine>();
+        for (int i = 0; i < 2; ++i)
+        {
+            e->setGlobal (s.global);
+            for (int b = 0; b < kMaxBands; ++b) e->setBand (b, s.bands[(size_t) b]);
+            if (i == 0) e->prepare (sr, block, 2);
+        }
+        return e;
+    };
+    auto run = [&] (const Setup& s)
+    {
+        std::vector<float> out;
+        render (*start (s), 0, length, out);
+        out.erase (out.begin(), out.begin() + (std::ptrdiff_t) out.size() / 2);
+        return out;
+    };
+    auto peakOf = [] (const std::vector<float>& x) { float p = 0.0f; for (auto v : x) p = juce::jmax (p, std::abs (v)); return p; };
+
+    // Without the delta the same settings with every band bypassed are left: at any number of bands, quality, slope, mix and gain, with mute and Space.
+    juce::Random rng (11);
+    for (int quality = 0; quality < 4; ++quality)
+        for (int bands = 1; bands <= kMaxBands; ++bands)
+        {
+            Setup s;
+            s.global.numBands = bands;
+            s.global.crossovers = { 120.0f, 500.0f, 1500.0f, 4000.0f, 9000.0f };
+            s.global.qualityIndex = quality;
+            s.global.slope = (st::dsp::Crossover::Slope) rng.nextInt (3);
+            s.global.mix = bands % 2 == 0 ? 1.0f : 0.25f + 0.5f * rng.nextFloat();
+            s.global.inputGainDb = 12.0f * rng.nextFloat() - 6.0f;
+            s.global.outputGainDb = 12.0f * rng.nextFloat() - 6.0f;
+            s.global.outputPan = rng.nextFloat() - 0.5f;
+            for (auto& b : s.bands)
+            {
+                b.style = rng.nextInt (getStyleNames().size());
+                b.driveDb = 20.0f * rng.nextFloat();
+                b.levelDb = 12.0f * rng.nextFloat() - 6.0f;
+                b.pan = rng.nextFloat() - 0.5f;
+                b.mix = 0.3f + 0.7f * rng.nextFloat();
+                b.toneDb[2] = 6.0f * rng.nextFloat();
+                b.channels = (ChannelMode) rng.nextInt (5);
+                b.space.mix = rng.nextInt (3) == 0 ? 0.3f : 0.0f;
+                b.audible = rng.nextInt (4) == 0 ? 0.0f : 1.0f;
+            }
+            const auto what = juce::String (bands) + " bands, quality " + juce::String (quality);
+            auto delta = s, clean = s, silent = s, muted = s;
+            delta.global.delta = silent.global.delta = muted.global.delta = true;
+            for (auto& b : clean.bands) { b.bypass = true; b.space.mix = 0.0f; }
+            silent.bands = clean.bands;
+            for (auto& b : muted.bands) b.audible = 0.0f;
+            const auto all = run (s), only = run (delta), rest = run (clean);
+            float off = 0.0f;
+            for (size_t i = 0; i < all.size(); ++i) off = juce::jmax (off, std::abs (all[i] - only[i] - rest[i]));
+            check (off < 2.0e-5f, "output - delta = the bands untouched: off by " + juce::String (off, 7) + ", " + what);
+            check (peakOf (run (silent)) < 1.0e-6f, "nothing changed, nothing heard: " + what);
+            check (peakOf (run (muted)) < 1.0e-6f, "a muted band adds nothing: " + what);
+        }
+
+    // Listening leaves no trace: switched on and off again the output is the one that never listened, bit for bit; and it never clicks.
+    for (int bands : { 1, 3 })
+    {
+        Setup s;
+        s.global.numBands = bands;
+        for (auto& b : s.bands) b.driveDb = 15.0f;
+        auto a = start (s), b = start (s);
+        auto g = s.global;
+        std::vector<float> plain, listened;
+        for (int part = 0; part < 6; ++part)
+        {
+            g.delta = part == 1 || part == 3;
+            b->setGlobal (g);
+            plain.clear();
+            listened.clear();
+            render (*a, part * 10, 10, plain);
+            render (*b, part * 10, 10, listened);
+            check ((plain == listened) == (part == 0 || part == 5), "Delta is heard while it is on and leaves no trace, part " + juce::String (part));
+        }
+
+        // a low sine through it: no step is steeper than the signals themselves are
+        auto c = start (s);
+        juce::AudioBuffer<float> buf (2, block);
+        std::array<float, 2> steepest {};   // at rest, while switching
+        float last = 0.0f;
+        for (int n = 0, pos = 0; n < 160; ++n)
+        {
+            const bool resting = n < 80;
+            g.delta = resting ? n >= 40 : n % 8 < 4;
+            c->setGlobal (g);
+            for (int i = 0; i < block; ++i, ++pos)
+                for (int ch = 0; ch < 2; ++ch) buf.setSample (ch, i, 0.5f * (float) std::sin (0.013 * pos));
+            c->process (buf, block);
+            for (int i = 0; i < block; ++i)
+            {
+                if (n > 20 && (n < 40 || n > 50)) steepest[resting ? 0 : 1] = juce::jmax (steepest[resting ? 0 : 1], std::abs (buf.getSample (0, i) - last));
+                last = buf.getSample (0, i);
+            }
+        }
+        check (steepest[1] < steepest[0] * 1.3f, "switching Delta does not click: " + juce::String (steepest[1] / steepest[0], 2) + " x the steepest step at rest");
+    }
+
+    // In the plug-in: bypass wins, presets and A / B leave it alone, the session keeps it.
+    StSatProcessor p;
+    p.setPlayConfigDetails (2, 2, sr, block);
+    p.prepareToPlay (sr, block);
+    setParam (p, ids::delta, 1.0f);
+    setParam (p, ids::bypass, 1.0f);
+    juce::AudioBuffer<float> buf (2, block);
+    juce::MidiBuffer midi;
+    std::vector<float> in, out;
+    for (int b = 0; b < 40; ++b)
+    {
+        for (int i = 0; i < block; ++i)
+        {
+            in.push_back (rng.nextFloat() - 0.5f);
+            for (int c = 0; c < 2; ++c) buf.setSample (c, i, in.back());
+        }
+        p.processBlock (buf, midi);
+        out.insert (out.end(), buf.getReadPointer (0), buf.getReadPointer (0) + block);
+    }
+    float off = 0.0f;
+    for (size_t i = out.size() / 2; i < out.size(); ++i) off = juce::jmax (off, std::abs (out[i] - in[i - (size_t) p.getLatencySamples()]));
+    check (off < 1.0e-6f, "bypass wins over Delta: off by " + juce::String (off, 7));
+    setParam (p, ids::bypass, 0.0f);
+    auto listens = [] (StSatProcessor& q) { return q.param (ids::delta).getValue() > 0.5f; };
+    for (int i : { 3, 0 })
+    {
+        p.presets.loadPreset (i);
+        st::pumpMessages (0.02);
+        check (listens (p), "loading a preset keeps Delta on");
+    }
+    p.ab.toggle();
+    st::pumpMessages (0.02);
+    check (listens (p), "A / B keeps Delta on");
+    juce::MemoryBlock state;
+    p.getStateInformation (state);
+    StSatProcessor q;
+    check (! listens (q), "Delta is off in a new instance");
+    q.setStateInformation (state.getData(), (int) state.getSize());
+    check (listens (q), "the session keeps Delta");
+}
+
+/** Under the hand: handles and crossovers stay under the pointer, the open area and the wheel move at the shell's speeds. */
+static void testDisplayGestures()
+{
+    using namespace stsat;
+    StSatProcessor p;
+    setParam (p, ids::numBands, 2.0f);
+    setParam (p, ids::crossover (0), 1000.0f);
+    std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
+    ed->setSize (StSatEditor::designWidth, StSatEditor::designHeight);
+    auto& d = *findChild<MultibandDisplay> (*ed);
+    for (int i = 0; i < 60; ++i) d.advanceFrame (1.0 / 60.0);
+    auto level = [&p] { return p.apvts.getRawParameterValue (ids::band (0, "level"))->load(); };
+    auto split = [&p] { return p.apvts.getRawParameterValue (ids::crossover (0))->load(); };
+    auto drag = [&d] (juce::Point<float> from, std::initializer_list<std::pair<juce::Point<float>, bool>> steps)   // where to, and Shift
+    {
+        d.mouseDown (st::testing::mouseEvent (d, from));
+        juce::Point<float> last = from;
+        for (auto& [by, shift] : steps) d.mouseDrag (st::testing::mouseEvent (d, last = from + by, 1, shift ? juce::ModifierKeys::shiftModifier : 0));
+        d.mouseUp (st::testing::mouseEvent (d, last));
+    };
+    auto near = [] (float a, float b, float by, const juce::String& what) { check (std::abs (a - b) < by, what + ": " + juce::String (a, 3) + ", expected " + juce::String (b, 3)); };
+
+    const float octave = (float) d.getWidth() / std::log2 (1000.0f);   // 20 Hz to 20 kHz over the whole width
+    const auto grip = d.getCrossoverGrip (0);
+    drag (grip.translated (4.0f, 0.0f), { { { 0.0f, 3.0f }, false } });
+    near (split(), 1000.0f, 0.5f, "a grip taken beside its middle does not jump");
+    drag (grip.translated (4.0f, 0.0f), { { { 0.5f * octave, 0.0f }, false }, { { octave, 0.0f }, false } });
+    near (split(), 2000.0f, 10.0f, "a crossover follows the pointer");
+    setParam (p, ids::crossover (0), 1000.0f);
+    drag (grip, { { { 0.5f * octave, 0.0f }, false }, { { 1.0f * octave, 0.0f }, true }, { { 1.5f * octave, 0.0f }, false } });
+    near (split(), 1000.0f * std::pow (2.0f, 1.1f), 15.0f, "Shift for a part of the way is fine there and never jumps");
+    setParam (p, ids::crossover (0), 1000.0f);
+
+    const juce::Point<float> open { 80.0f, 70.0f };
+    drag (open, { { { 0.0f, -30.0f }, false } });
+    near (level(), 3.0f, 0.02f, "the open area of a band: 0.1 dB a pixel");
+    drag (open, { { { 0.0f, 30.0f }, true } });
+    near (level(), 2.4f, 0.02f, "... and a fifth of that with Shift");
+
+    auto wheel = [&d] (juce::Point<float> at, float delta, int mods = 0, bool smooth = false, bool inertial = false)
+    {
+        juce::MouseWheelDetails w {};
+        w.deltaY = delta;
+        w.isSmooth = smooth;
+        w.isInertial = inertial;
+        d.mouseWheelMove (st::testing::mouseEvent (d, at, 1, mods), w);
+    };
+    setParam (p, ids::band (0, "level"), 0.0f);
+    p.undoManager.beginNewTransaction();
+    for (int i = 0; i < 3; ++i) wheel (open, 0.234f);
+    near (level(), 0.6f, 0.011f, "a notch of the wheel is 0.2 dB");
+    wheel (open, 0.234f, juce::ModifierKeys::shiftModifier);
+    near (level(), 0.65f, 0.011f, "a quarter with Shift");
+    wheel (open, 0.1f, 0, true, true);
+    near (level(), 0.65f, 0.011f, "nothing after the fingers have left the trackpad");
+    p.undoManager.undo();
+    near (level(), 0.0f, 0.011f, "one turn is one undo step");
+    wheel (grip.withY (70.0f), 0.234f);
+    near (split(), 1000.0f * std::pow (1000.0f, 0.005f), 1.0f, "the wheel over a crossover");
+}
+
+/** LFOs, envelopes and macros on In, Mix, Out and Pan, as the footer's numbers take them. */
+static void testFooterModulation()
+{
+    using namespace stsat;
+    using Source = st::mod::SourceId;
+    StSatProcessor p;
+    p.setPlayConfigDetails (2, 2, 48000.0, 256);
+    p.prepareToPlay (48000.0, 256);
+    for (int b = 0; b < kMaxBands; ++b) setParam (p, ids::band (b, "bypass"), 1.0f);
+    std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
+    ed->setSize (StSatEditor::designWidth, StSatEditor::designHeight);
+    auto& strip = *findChild<st::ModulationStrip> (*ed);
+    auto& footer = *findChild<FooterBar> (*ed);
+    auto box = [&footer] (const juce::String& id) -> st::NumberBox*
+    {
+        for (auto* c : footer.getChildren())
+            if (auto* b = dynamic_cast<st::NumberBox*> (c); b != nullptr && b->getParameter().getParameterID() == id) return b;
+        return nullptr;
+    };
+    const juce::StringArray targets { ids::inputGain, ids::mix, ids::outputGain, ids::outputPan };
+    auto drop = [&] (Source source, const juce::String& id)
+    {
+        auto* b = box (id);
+        const juce::DragAndDropTarget::SourceDetails s (st::Knob::makeModulationDragDescription (p.modMatrix.getSourceIndex (source), juce::Colours::orange), &strip, {});
+        check (b != nullptr && b->isInterestedInDragSource (s), id + " takes a modulation source");
+        if (b == nullptr) return;
+        b->itemDragEnter (s);
+        b->itemDropped (s);
+        check (p.modMatrix.getRouting (source, id).has_value(), "dropping " + p.modMatrix.getSourceName (source) + " on " + id + " routes it");
+    };
+    for (auto source : { Source::lfo (0), Source::envelope (0), Source::macro (0) })
+        for (auto& id : targets) drop (source, id);
+    check (p.modMatrix.getNumRoutings() == 12, "an LFO, an envelope and a macro on each of In, Mix, Out and Pan");
+    p.undoManager.undo();
+    check (p.modMatrix.getNumRoutings() == 11, "one undo takes a drop back");
+
+    p.addBand (400.0f);
+    p.addBand (3000.0f);
+    p.removeBand (0);
+    check (p.modMatrix.getNumRoutings() == 11, "bands come and go, the footer's modulation stays");
+    setParam (p, ids::numBands, 1.0f);
+
+    // what the macro does to a steady tone, left and right
+    auto level = [&p]
+    {
+        juce::AudioBuffer<float> buf (2, 256);
+        juce::MidiBuffer midi;
+        for (int b = 0; b < 40; ++b)
+        {
+            for (int i = 0; i < 256; ++i)
+                for (int c = 0; c < 2; ++c) buf.setSample (c, i, 0.1f * (float) std::sin (juce::MathConstants<double>::twoPi * 750.0 * i / 48000.0));
+            p.processBlock (buf, midi);
+        }
+        return std::pair { juce::Decibels::gainToDecibels (buf.getMagnitude (0, 0, 256) / 0.1f, -90.0f), juce::Decibels::gainToDecibels (buf.getMagnitude (1, 0, 256) / 0.1f, -90.0f) };
+    };
+    auto& macro = p.param (p.modMatrix.getParamId (Source::macro (0)));
+    for (auto& id : targets)
+    {
+        p.modMatrix.clearRoutings();
+        setParam (p, ids::band (0, "mute"), id == ids::mix ? 1.0f : 0.0f);   // then only the dry share is heard
+        setParam (p, ids::mix, id == ids::mix ? 50.0f : 100.0f);
+        p.modMatrix.addRouting (Source::macro (0), id, id == ids::outputPan ? 0.5f : -0.25f);
+        const float set = p.param (id).getValue();
+        macro.setValueNotifyingHost (0.0f);
+        const auto rest = level();
+        macro.setValueNotifyingHost (1.0f);
+        const auto moved = level();
+        const float left = moved.first - rest.first, right = moved.second - rest.second;
+        const float expected = id == ids::mix ? 3.52f : -12.0f;   // a quarter of the range: 48 dB, or from half to three quarters dry
+        check (id == ids::outputPan ? left < -60.0f && std::abs (right) < 0.1f : std::abs (left - expected) < 0.15f && std::abs (right - expected) < 0.15f,
+               "the macro moves " + id + ": " + juce::String (left, 2) + " dB left, " + juce::String (right, 2) + " dB right");
+        check (juce::exactlyEqual (p.param (id).getValue(), set), id + " itself stays");
+        st::pumpMessages (0.15);
+        check (! box (id)->getModulationBar().isEmpty(), id + " shows its range");
+    }
+}
+
 static int runTests()
 {
     juce::ScopedJuceInitialiser_GUI gui;
 
     testGlobalMix();
+    testDelta();
 
     auto proc = std::make_unique<StSatProcessor>();
     auto& p = *proc;
@@ -537,6 +841,8 @@ static int runTests()
     }
 
     testCrossoverModulation();
+    testFooterModulation();
+    testDisplayGestures();
 
     // ---- State round trip
     juce::MemoryBlock state;
@@ -866,9 +1172,47 @@ struct SnapshotApp : juce::JUCEApplicationBase
             const auto& m = d.getCrossoverModulation (1);
             d.mouseMove (st::testing::mouseEvent (d, { m.hi - 2.0f, m.y }));
         } });
+        // the footer: modulated numbers, a source on its way to them, the longest texts with Delta on
+        auto numbers = [&p, modulated]
+        {
+            modulated();
+            p.modMatrix.clearRoutings();
+            setParam (p, p.modMatrix.getParamId (st::mod::SourceId::macro (0)), 70.0f);
+            p.modMatrix.addRouting (st::mod::SourceId::lfo (0), stsat::ids::inputGain, 0.15f);
+            p.modMatrix.addRouting (st::mod::SourceId::macro (0), stsat::ids::mix, -0.4f);
+            p.modMatrix.addRouting (st::mod::SourceId::envelope (0), stsat::ids::outputGain, -0.2f);
+            p.modMatrix.addRouting (st::mod::SourceId::lfo (0), stsat::ids::outputPan, 0.3f);
+            p.modMatrix.addRouting (st::mod::SourceId::lfo (0), stsat::ids::band (0, "drive"), 0.3f);
+        };
+        snap->jobs.push_back ({ numbers, "18_footer_modulation" });
+        snap->jobs.push_back ({ {}, "19_footer_modulation_small", 0.75f });
+        snap->jobs.push_back ({ numbers, "22_footer_drop", 1.0f, [&p] (juce::Component& ed)
+        {
+            p.modMatrix.clearRoutings();
+            findChild<st::ModulationStrip> (ed)->onSourceDrag (0);
+            auto& footer = *findChild<stsat::FooterBar> (ed);
+            for (auto* c : footer.getChildren())
+                if (auto* b = dynamic_cast<st::NumberBox*> (c); b != nullptr && b->getParameter().getParameterID() == stsat::ids::outputGain)
+                    b->itemDragEnter ({ st::Knob::makeModulationDragDescription (0, p.modMatrix.getSourceColour (0)), &footer, {} });
+        } });
+        snap->jobs.push_back ({ [&p, numbers]
+        {
+            numbers();
+            p.uiState.setProperty ("modulationOpen", false, nullptr);
+            p.uiState.setProperty ("analyzer", 2, nullptr);
+            for (auto [id, v] : { std::pair { stsat::ids::quality, 3.0f }, { stsat::ids::slope, 2.0f }, { stsat::ids::delta, 1.0f }, { stsat::ids::inputGain, -24.0f }, { stsat::ids::mix, 100.0f },
+                                  { stsat::ids::outputGain, -23.9f }, { stsat::ids::outputPan, -100.0f } }) setParam (p, id, v);
+            p.applyQualityChange();
+        }, "23_delta_longest_texts" });
+        snap->jobs.push_back ({ {}, "24_delta_longest_texts_small", 0.75f });
         // the shell's update popup (it comes by itself when the website has a newer version, but never in tests)
         const auto updatePopup = [] (juce::Component& ed) { dynamic_cast<StSatEditor&> (ed).showUpdateNotice ("9.9.9"); };
-        snap->jobs.push_back ({ [&p] { p.presets.loadPreset (0); }, "30_update_popup", 1.0f, updatePopup });
+        snap->jobs.push_back ({ [&p]
+        {
+            p.presets.loadPreset (0);
+            p.uiState.setProperty ("analyzer", 1, nullptr);
+            setParam (p, stsat::ids::delta, 0.0f);
+        }, "30_update_popup", 1.0f, updatePopup });
         snap->jobs.push_back ({ {}, "31_update_popup_small", 0.75f, updatePopup });
         snap->jobs.push_back ({ [&p, modulated]
         {
@@ -919,6 +1263,7 @@ struct SnapshotApp : juce::JUCEApplicationBase
         };
         snap->jobs.push_back ({ hero, "20_hero", 1.0f, {}, 90, chord });
         snap->jobs.push_back ({ {}, "21_hero_folded", 1.0f, toggle, 90, chord });
+        snap->jobs.push_back ({ [&p, hero] { hero(); setParam (p, stsat::ids::delta, 1.0f); }, "25_hero_delta", 1.0f, {}, 90, chord });
         snap->startTimerHz (60);
     }
 };
@@ -935,9 +1280,10 @@ int main (int argc, char** argv)
         // processor time while it plays, as a DAW's meter shows it (options: st_load.h)
         juce::ScopedJuceInitialiser_GUI gui;
         StSatProcessor p;
-        // "bands": three bands at rest, "splits": the same with an LFO on both crossovers
+        // "bands": three bands at rest, "splits": the same with an LFO on both crossovers, "numbers": with an LFO on In, Mix, Out and Pan
         return st::runLoadTool (p, args, { { "bands", [&p] { p.presets.loadPreset (0); p.modMatrix.clearRoutings(); p.addBand (300.0f); p.addBand (3000.0f); } },
-                                           { "splits", [&p] { for (int i = 0; i < 2; ++i) p.modMatrix.addRouting (st::mod::SourceId::lfo (0), stsat::ids::crossover (i), 0.15f); } } });
+                                           { "splits", [&p] { for (int i = 0; i < 2; ++i) p.modMatrix.addRouting (st::mod::SourceId::lfo (0), stsat::ids::crossover (i), 0.15f); } },
+                                           { "numbers", [&p] { p.modMatrix.clearRoutings(); for (auto& id : { stsat::ids::inputGain, stsat::ids::mix, stsat::ids::outputGain, stsat::ids::outputPan }) p.modMatrix.addRouting (st::mod::SourceId::lfo (0), id, 0.1f); } } });
     }
     if (args.contains ("--video"))
         return runVideoRender (argc, argv);

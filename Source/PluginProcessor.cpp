@@ -30,8 +30,9 @@ StSatProcessor::StSatProcessor()
     bind (quality, ids::quality);
     bind (autoGain, ids::autoGain);
     bind (bypassAll, ids::bypass);
-    presets.keepParameters = { ids::bypass };
-    ab.keepParameters = { ids::bypass };
+    bind (deltaListen, ids::delta);
+    presets.keepParameters = { ids::bypass, ids::delta };
+    ab.keepParameters = { ids::bypass, ids::delta };
     for (int i = 0; i < kMaxCrossovers; ++i)
         bind (crossovers[(size_t) i], ids::crossover (i));
 
@@ -162,6 +163,7 @@ void StSatProcessor::updateEngineSettings (bool modActive, bool tapping) noexcep
     g.outputGainDb = readVal (outGain);
     g.mix = readVal (mix) * 0.01f;
     g.outputPan = readVal (outPan) * 0.01f;
+    g.delta = deltaListen.getBool() && ! bypassAll.getBool();
     if (bypassAll.getBool()) g.inputGainDb = g.outputGainDb = g.mix = g.outputPan = 0.0f;   // the delayed dry signal alone
     for (int i = 0; i < kMaxCrossovers; ++i)
         g.crossovers[(size_t) i] = readVal (crossovers[(size_t) i]);

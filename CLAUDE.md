@@ -21,6 +21,12 @@ Plugin-specific notes:
 - Modulated crossovers: each is a modulation zone (`MultibandDisplay::CrossoverZone`, over its grip) that the shell's binder and trails
   find; the display itself takes the drops. The grip stays at the parameter, the coloured line shows the split now, the bar its range.
   Adding or removing a band moves the routings along (`StSatProcessor::remapRoutings`).
+- In, Mix, Out and Pan in the footer are `st::NumberBox`es, which take modulation by themselves (bar and dot below the number, trails
+  down from the tiles).
+- Delta (`delta`, kept by presets and A / B): `Engine` subtracts `cleanSum`, the bands before they are processed (`BandProcessor::addInputTo`),
+  at the global mix stage. With Delta off nothing of it runs and the sound is bit for bit what it was; keep it that way.
+- Mouse: handles and crossovers follow the pointer (`st::PointerTrail`), a band's open area, a depth bar and the wheel use the shell's speeds
+  (`st_shell/ui/Gestures.h`). No numbers of its own here.
 - Verify: `StSatPluginTests` (stress), `StSatPluginTests --snapshot <dir>` (look at the PNGs), `auval -v aufx Stst StAu`.
   Website videos: `StSatPluginTests --video <dir> [scene ...]` (`tests/VideoRender.cpp`, on the shell's
   `st_shell/testing/st_video.h`): scenes drum-bus, vocal-space.

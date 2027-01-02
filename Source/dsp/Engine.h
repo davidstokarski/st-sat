@@ -54,6 +54,8 @@ public:
     void setSettings (const BandSettings&) noexcept;
     /** In place. `numSamples` at the oversampled rate. */
     void process (juce::AudioBuffer<float>& band, int numSamples) noexcept;
+    /** Adds the band as it comes in to `sum`, muted like the band itself: what Delta subtracts. Call before process(). */
+    void addInputTo (juce::AudioBuffer<float>& sum, const juce::AudioBuffer<float>& band, int numSamples) const noexcept;
     /** Adds this band's Space (reverb) to `band`, ducked by `duckSourcePeak` (linear peak of the chosen source this block). */
     void processSpace (juce::AudioBuffer<float>& band, int numSamples, float duckSourcePeak) noexcept;
     bool isSpaceActive() const noexcept { return spaceRunning || settings.space.mix > 0.0005f; }
@@ -116,6 +118,7 @@ public:
         st::dsp::Crossover::Slope slope = st::dsp::Crossover::Slope::db24;
         int qualityIndex = 1;   // 0..3 -> 1x..8x
         float inputGainDb = 0.0f, outputGainDb = 0.0f, mix = 1.0f, outputPan = 0.0f;
+        bool delta = false;     // only what the bands add or take away: mix x (bands - their input), then output gain and pan
 
         ST_EQUAL_IF_ALL_MEMBERS_ARE (GlobalSettings)
     };
@@ -158,10 +161,11 @@ private:
     st::dsp::Crossover crossover;
     st::dsp::DelayLine dryDelay;
     std::array<juce::AudioBuffer<float>, st::dsp::Crossover::kMaxBands> bandBuffers;
-    juce::AudioBuffer<float> osInput, dryBuffer, ramps;
+    juce::AudioBuffer<float> osInput, cleanSum, dryBuffer, ramps;
 
     st::dsp::LinearSmoother inGain, outGain, mixSmoother, panL, panR;
     st::dsp::LinearSmoother dryMatch;   // the dry signal: 0 = plain delayed input (mix at 0 %, bypass), 1 = the split's raw sum
+    st::dsp::LinearSmoother deltaAmount;
     double baseRate = 48000.0;
     int maxBlock = 0, numCh = 2, currentFactor = -1;
 

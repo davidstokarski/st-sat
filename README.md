@@ -45,8 +45,9 @@ or copy `ST Sat.vst3` to `~/.vst3/`.
   stereo / mid / side / left / right processing, solo / mute / bypass
 - **Space**: per-band reverb with 8 sounds (Room, Chamber, Plate, Hall, Cathedral, Spring, Ambience, Bloom), decay,
   size, pre-delay, tone, width, tail compression and ducking from this band, any band, all bands or the input
-- Modulation: LFOs (tempo sync), envelope followers (input or any band), macros — drag a connector onto any knob,
-  drag the coloured arc to change depth
+- Modulation: LFOs (tempo sync), envelope followers (input or any band), macros — drag a connector onto any knob, a crossover,
+  or In, Mix, Out and Pan in the footer; drag the coloured arc or bar to change depth
+- **Delta** in the footer: hear only what ST Sat adds or takes away; press and hold to listen just for that long
 - The notch at the bottom of the window opens the modulation section and folds it away again, for a taller display; the spectrum runs behind it
 - Oversampling 1x–8x (switched safely off the audio thread), global input / mix / output / pan
 - Presets, A/B compare, undo/redo, resizable UI, native macOS menus
@@ -89,8 +90,12 @@ version in `CMakeLists.txt` (bump `project(... VERSION x.y.z)` first for a new r
   modulation depth. Spread / Pan works the same way: spread in the middle, pan on the ring.
 - Tone is one curve with four points: drag a point up or down.
 - `•••` next to Dynamics or Space opens their detail panels.
+- Delta plays the processed bands minus the bands as they came in, at the global mix, output gain and pan. Input gain is on both
+  sides and not heard as a difference; a band's level, pan, tone, Dynamics, Space and Auto Gain are changes and are. Presets and
+  A/B leave Delta as it is, and Bypass wins over it.
 - Double-click a knob, a band's handle or a footer value to type it; Cmd-click (Ctrl-click on Windows) or Alt-click resets it;
-  Shift-drag is fine control.
+  Shift-drag is fine control. The wheel moves decibels by 0.2 dB per notch and everything else by half a percent, with Shift a quarter
+  of that; over the display it turns the level of the band, over a grip the crossover.
 
 ## Contributing
 

@@ -74,7 +74,7 @@ private:
     struct MRef : st::params::Ref { int target = -1; };
 
     // Cached parameters
-    MRef inGain, outGain, mix, outPan, numBands, slope, quality, autoGain, bypassAll;
+    MRef inGain, outGain, mix, outPan, numBands, slope, quality, autoGain, bypassAll, deltaListen;
     std::array<MRef, stsat::kMaxCrossovers> crossovers;
 
     struct BandRefs

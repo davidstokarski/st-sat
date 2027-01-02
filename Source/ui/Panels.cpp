@@ -452,6 +452,7 @@ FooterBar::FooterBar (StSatProcessor& p)
     : quality (p.param (ids::quality), &p.undoManager),
       slope (p.param (ids::slope), &p.undoManager),
       autoGain (p.param (ids::autoGain), &p.undoManager, "Auto Gain", st::Theme::get().positive),
+      delta (p.param (ids::delta), &p.undoManager, "Delta"),
       input (p.param (ids::inputGain), &p.undoManager, "In"),
       mix (p.param (ids::mix), &p.undoManager, "Mix"),
       output (p.param (ids::outputGain), &p.undoManager, "Out"),
@@ -462,15 +463,19 @@ FooterBar::FooterBar (StSatProcessor& p)
     slope.setFlatStyle (true);
     slope.setCaption ("Slope");
     autoGain.setFlatStyle (true);
+    delta.setFlatStyle (true);
+    delta.setPressAndHold (true);
     for (auto* n : { &input, &mix, &output, &pan }) n->setFlatStyle (true);
 
     quality.setTooltip ("Oversampling: higher = less aliasing, more CPU");
     slope.setTooltip ("Crossover steepness");
     autoGain.setTooltip ("Keeps loudness roughly constant as you change Drive");
-    input.setTooltip ("Input gain (drag)");
-    mix.setTooltip ("Global dry/wet, latency compensated (drag)");
-    output.setTooltip ("Output gain (drag)");
-    pan.setTooltip ("Output balance (drag)");
+    delta.setTooltip ("Hear only what ST Sat adds or takes away. Press and hold to listen just for that long.");
+    const juce::String modulated = ". Drag to change; drop an LFO, envelope or macro on it, or right-click, to modulate it";
+    input.setTooltip ("Input gain" + modulated);
+    mix.setTooltip ("Global dry/wet, latency compensated" + modulated);
+    output.setTooltip ("Output gain" + modulated);
+    pan.setTooltip ("Output balance" + modulated);
 
     analyzer.setDropdownArrow (true);
     analyzer.onClick = [this]
@@ -482,7 +487,7 @@ FooterBar::FooterBar (StSatProcessor& p)
         st::showMenu (m, &analyzer, [safe = juce::Component::SafePointer<FooterBar> (this)] (int r) { if (safe != nullptr && r > 0) safe->setAnalyzerMode (r - 1); });
     };
 
-    for (juce::Component* c : { (juce::Component*) &quality, (juce::Component*) &slope, (juce::Component*) &autoGain, (juce::Component*) &analyzer,
+    for (juce::Component* c : { (juce::Component*) &quality, (juce::Component*) &slope, (juce::Component*) &autoGain, (juce::Component*) &analyzer, (juce::Component*) &delta,
                                 (juce::Component*) &input, (juce::Component*) &mix, (juce::Component*) &output, (juce::Component*) &pan })
         addAndMakeVisible (c);
 }
@@ -511,15 +516,17 @@ void FooterBar::resized()
 {
     auto r = getLocalBounds().reduced (24, 0);
     dividers.clear();
-    auto divide = [this, &r] { dividers.push_back ((float) r.getX() + 10.0f); r.removeFromLeft (20); };
+    auto divide = [this, &r] { dividers.push_back ((float) r.getX() + 8.0f); r.removeFromLeft (16); };
 
-    quality.setBounds (r.removeFromLeft (170));
+    quality.setBounds (r.removeFromLeft (150));
     divide();
-    slope.setBounds (r.removeFromLeft (150));
+    slope.setBounds (r.removeFromLeft (124));
     divide();
-    autoGain.setBounds (r.removeFromLeft (100));
+    autoGain.setBounds (r.removeFromLeft (82));
     divide();
     analyzer.setBounds (r.removeFromLeft (128));
+    divide();
+    delta.setBounds (r.removeFromLeft (62));
 
     pan.setBounds (r.removeFromRight (72));
     r.removeFromRight (8);

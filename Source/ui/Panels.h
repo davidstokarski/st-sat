@@ -119,7 +119,7 @@ public:
 
 private:
     st::Dropdown quality, slope;
-    st::ToggleChip autoGain;
+    st::ToggleChip autoGain, delta;
     st::FlatButton analyzer { "", "Spectrum analyser" };
     st::NumberBox input, mix, output, pan;
     int analyzerMode = 1;

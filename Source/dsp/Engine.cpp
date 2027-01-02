@@ -418,6 +418,19 @@ void BandProcessor::process (juce::AudioBuffer<float>& band, int n) noexcept
     outputLevelDb.store (quickGainToDb (levelFollower, -100.0f), std::memory_order_relaxed);
 }
 
+void BandProcessor::addInputTo (juce::AudioBuffer<float>& sum, const juce::AudioBuffer<float>& band, int n) const noexcept
+{
+    for (int c = 0; c < juce::jmin (sum.getNumChannels(), band.getNumChannels()); ++c)
+    {
+        auto gain = audibleGain;   // a copy: process() moves the real one along
+        const float* x = band.getReadPointer (c);
+        if (! gain.isSmoothing())
+            juce::FloatVectorOperations::addWithMultiply (sum.getWritePointer (c), x, gain.getCurrent(), n);
+        else
+            for (int i = 0; i < n; ++i) sum.getWritePointer (c)[i] += x[i] * gain.getNext();
+    }
+}
+
 void BandProcessor::processSpace (juce::AudioBuffer<float>& band, int n, float duckSourcePeak) noexcept
 {
     const auto& sp = settings.space;
@@ -544,14 +557,17 @@ void Engine::prepare (double sampleRate, int maxBlockSize, int channels)
     for (auto& b : bandBuffers)
         b.setSize (numCh, maxOs, false, false, true);
     osInput.setSize (numCh, maxOs, false, false, true);
+    cleanSum.setSize (numCh, maxOs, false, false, true);
     ramps.setSize (5, maxBlockSize, false, false, true);
 
     for (auto* s : { &inGain, &outGain, &mixSmoother, &panL, &panR, &dryMatch })
         s->prepare (sampleRate, 30.0);
+    deltaAmount.prepare (sampleRate, 20.0);
     inGain.setCurrentAndTarget (juce::Decibels::decibelsToGain (global.inputGainDb));
     outGain.setCurrentAndTarget (juce::Decibels::decibelsToGain (global.outputGainDb));
     mixSmoother.setCurrentAndTarget (global.mix);
     dryMatch.setCurrentAndTarget (global.mix > 0.0f ? 1.0f : 0.0f);
+    deltaAmount.setCurrentAndTarget (global.delta ? 1.0f : 0.0f);
     panL.setCurrentAndTarget (1.0f);
     panR.setCurrentAndTarget (1.0f);
 
@@ -616,6 +632,7 @@ void Engine::setGlobal (const GlobalSettings& g) noexcept
     outGain.setTarget (juce::Decibels::decibelsToGain (g.outputGainDb));
     mixSmoother.setTarget (juce::jlimit (0.0f, 1.0f, g.mix));
     dryMatch.setTarget (g.mix > 0.0f ? 1.0f : 0.0f);
+    deltaAmount.setTarget (g.delta ? 1.0f : 0.0f);
     const float p = juce::jlimit (-1.0f, 1.0f, g.outputPan);
     panL.setTarget (p <= 0.0f ? 1.0f : std::cos (p * juce::MathConstants<float>::halfPi));
     panR.setTarget (p >= 0.0f ? 1.0f : std::cos (-p * juce::MathConstants<float>::halfPi));
@@ -643,6 +660,9 @@ void Engine::process (juce::AudioBuffer<float>& buffer, int n) noexcept
     // (it also shares the oversampler's own phase). At 0 % (and bypass) it is the plain delayed input; `dryMatch` fades between the two.
     const bool matchMoves = dryMatch.isSmoothing();
     const bool needSplitSum = ! mixUnity && (matchMoves || dryMatch.getCurrent() > 0.0f);
+
+    // Delta subtracts the bands as they come in, before they are processed, for the same reason.
+    const bool listening = deltaAmount.isSmoothing() || deltaAmount.getCurrent() > 0.0f;
 
     // Dry path (latency compensated) for the global mix; at 1x with mix=100% there is no latency state to keep warm.
     if (needDry)
@@ -715,6 +735,11 @@ void Engine::process (juce::AudioBuffer<float>& buffer, int n) noexcept
             for (int c = 0; c < channels; ++c)
                 osInput.copyFrom (c, 0, upPtrs[c], osN);
         if (onBandSplit && (wantBandSplitMask & 1u)) onBandSplit (0, bandView, osN);
+        if (listening)
+        {
+            cleanSum.clear (0, osN);
+            bands[0].addInputTo (cleanSum, bandView, osN);
+        }
         bands[0].process (bandView, osN);
         if (anySpace)
         {
@@ -743,12 +768,15 @@ void Engine::process (juce::AudioBuffer<float>& buffer, int n) noexcept
                     osInput.addFrom (c, 0, bandBuffers[(size_t) b], c, 0, osN);
             }
 
+        if (listening) cleanSum.clear (0, osN);
+
         std::array<float, kMaxBands> bandPeak {};
         float allPeak = 0.0f;
         for (int b = 0; b < active; ++b)
         {
             juce::AudioBuffer<float> bandView (bandBuffers[(size_t) b].getArrayOfWritePointers(), channels, osN);
             if (onBandSplit && (wantBandSplitMask & (1u << b))) onBandSplit (b, bandView, osN);
+            if (listening) bands[(size_t) b].addInputTo (cleanSum, bandView, osN);
             bands[(size_t) b].process (bandView, osN);
 
             if (anySpace)
@@ -791,10 +819,10 @@ void Engine::process (juce::AudioBuffer<float>& buffer, int n) noexcept
     }
 
     // Global mix, before down-sampling so that the split's raw sum shares the bands' way down. out = m * bands + (1 - m) * dry
-    const bool dryMoves = mixSmoother.isSmoothing() || matchMoves;
+    const bool dryMoves = mixSmoother.isSmoothing() || matchMoves || listening;
     float plainDry = 0.0f;                             // gain of the plain delayed dry signal, added after down-sampling
     float* plainDryRamp = ramps.getWritePointer (4);   // ... while it moves
-    if (mixUnity)
+    if (mixUnity && ! listening)
     {
         dryMatch.skip (n);
     }
@@ -824,6 +852,17 @@ void Engine::process (juce::AudioBuffer<float>& buffer, int n) noexcept
             plainDryRamp[i] = dryGain * (1.0f - match);
             splitRamp[i] = dryGain * match / (inMoves ? inRamp[i] : inNow);
         }
+        float* cleanRamp = ramps.getWritePointer (3);
+        if (listening)   // the dry signal goes, and out = m * (bands - their input)
+        {
+            deltaAmount.fillRamp (cleanRamp, n);
+            for (int i = 0; i < n; ++i)
+            {
+                plainDryRamp[i] *= 1.0f - cleanRamp[i];
+                splitRamp[i] *= 1.0f - cleanRamp[i];
+                cleanRamp[i] *= wetRamp[i];
+            }
+        }
         const int factor = osN / n;
         for (int c = 0; c < channels; ++c)
         {
@@ -832,6 +871,10 @@ void Engine::process (juce::AudioBuffer<float>& buffer, int n) noexcept
             for (int i = 0; i < n; ++i)
                 for (int k = i * factor; k < (i + 1) * factor; ++k)
                     x[k] = wetRamp[i] * x[k] + (needSplitSum ? splitRamp[i] * raw[k] : 0.0f);
+            if (listening)
+                for (int i = 0; i < n; ++i)
+                    for (int k = i * factor; k < (i + 1) * factor; ++k)
+                        x[k] -= cleanRamp[i] * cleanSum.getReadPointer (c)[k];
         }
     }
 
