@@ -84,8 +84,8 @@ Builds a universal binary, zips `ST Sat.vst3` + `ST Sat.component` and publishes
 version in `CMakeLists.txt` (bump `project(... VERSION x.y.z)` first for a new release).
 
 ## Usage tips
-- Drag a band's grey handle up/down for its level; drag the dashed-line grips to move crossovers; double-click the
-  display to add a band; × on the band bar removes it.
+- Drag a band's handle up/down for its level; drag a crossover by its grip or anywhere along its line; double-click an open part
+  of the display to add a band; × on the band bar removes it.
 - The big knob has three parts: drag the middle for drive, the ring of ticks for the band's gain, the arc outside for the
   modulation depth. Spread / Pan works the same way: spread in the middle, pan on the ring.
 - Tone is one curve with four points: drag a point up or down.
@@ -93,9 +93,10 @@ version in `CMakeLists.txt` (bump `project(... VERSION x.y.z)` first for a new r
 - Delta plays the processed bands minus the bands as they came in, at the global mix, output gain and pan. Input gain is on both
   sides and not heard as a difference; a band's level, pan, tone, Dynamics, Space and Auto Gain are changes and are. Presets and
   A/B leave Delta as it is, and Bypass wins over it.
-- Double-click a knob, a band's handle or a footer value to type it; Cmd-click (Ctrl-click on Windows) or Alt-click resets it;
-  Shift-drag is fine control. The wheel moves decibels by 0.2 dB per notch and everything else by half a percent, with Shift a quarter
-  of that; over the display it turns the level of the band, over a grip the crossover.
+- Double-click a knob, a band's handle, a crossover or a footer value to type it; Cmd-click (Ctrl-click on Windows and Linux)
+  or Alt-click resets it; a right-click opens its menu; Shift-drag is fine control. The wheel moves decibels by 0.2 dB per
+  notch and everything else by half a percent, with Shift a quarter of that; over the display it turns the level of the band,
+  over a crossover its frequency. It leaves Oversampling alone, because that changes the latency.
 
 ## Contributing
 

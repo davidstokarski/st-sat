@@ -680,6 +680,129 @@ static void testDisplayGestures()
     near (split(), 1000.0f * std::pow (1000.0f, 0.005f), 1.0f, "the wheel over a crossover");
 }
 
+/** A crossover and a band's handle answer like a knob: typed, reset, and a menu on a right-click (asked for from the host, never opened). */
+static void testHandlesAnswer()
+{
+    using namespace stsat;
+    using M = juce::ModifierKeys;
+    StSatProcessor p;
+    setParam (p, ids::numBands, 3.0f);
+    std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
+    ed->setSize (StSatEditor::designWidth, StSatEditor::designHeight);
+    auto& d = *findChild<MultibandDisplay> (*ed);
+    auto settle = [&d] { for (int i = 0; i < 90; ++i) d.advanceFrame (1.0 / 60.0); };
+    auto split = [&p] (int i) { return p.apvts.getRawParameterValue (ids::crossover (i))->load(); };
+    auto put = [&] (float one, float two) { setParam (p, ids::crossover (0), one); setParam (p, ids::crossover (1), two); p.apvts.copyState(); p.undoManager.clearUndoHistory(); settle(); };
+    auto is = [&] (int i, float hz, const juce::String& what) { check (std::abs (split (i) / hz - 1.0f) < 0.002f, what + ": " + juce::String (split (i), 1) + " Hz, not " + juce::String (hz, 1)); };
+    auto steps = [&p] { return p.undoManager.getUndoDescriptions().size(); };
+    const auto plainDefault = [&p] (int i) { auto& q = p.param (ids::crossover (i)); return q.convertFrom0to1 (q.getDefaultValue()); };
+    const float first = plainDefault (0), second = plainDefault (1);
+
+    for (const bool line : { false, true })          // the grip, and the line above it
+    {
+        const juce::String where (line ? " (line)" : " (grip)");
+        auto at = [&] (int i) { const auto g = d.getCrossoverGrip (i); return line ? g.withY (70.0f) : g; };
+        for (const int mod : { (int) M::commandModifier, (int) M::altModifier })
+        {
+            put (first * 0.6f, second * 1.5f);
+            st::testing::click (d, at (0), mod);
+            is (0, first, "Cmd- or Alt-click resets a crossover" + where);
+            is (1, second * 1.5f, "and leaves the other" + where);
+            check (steps() == 1, "as one step" + where);
+            d.mouseDrag (st::testing::mouseEvent (d, at (0).translated (40.0f, 0.0f), 1, mod));
+            is (0, first, "which is no drag" + where);
+            settle();
+            d.mouseDoubleClick (st::testing::mouseEvent (d, at (0), 2, mod));
+            check (st::testing::openField (d) == nullptr, "two quick resets open no field" + where);
+            p.undoLastStep();
+            is (0, first * 0.6f, "undo takes the reset back" + where);
+        }
+
+        for (const auto& [text, hz, count] : { std::tuple { "640", 640.0f, 1 }, std::tuple { "1.2k", 1200.0f, 1 }, std::tuple { "", 500.0f, 0 }, std::tuple { "low", 500.0f, 0 },
+                                               std::tuple { "9000", 4000.0f / 1.18f, 1 } })       // the last stops at its neighbour
+        {
+            put (500.0f, 4000.0f);
+            const int bands = p.getNumBands();
+            st::testing::doubleClick (d, at (0));
+            auto* field = st::testing::openField (d);
+            check (field != nullptr && p.getNumBands() == bands, "double-click on a crossover opens its field and adds no band" + where);
+            if (field == nullptr) continue;
+            check (std::abs (field->getBounds().toFloat().getCentreX() - d.getCrossoverGrip (0).x) < 1.0f && field->getBottom() < d.getCrossoverGrip (0).y, "right above the grip" + where);
+            field->setText (text, false);
+            field->onReturnKey();
+            st::pumpMessages (0.02);
+            is (0, hz, juce::String ("typed \"") + text + "\"" + where);
+            is (1, 4000.0f, "the next crossover stays" + where);
+            check (steps() == count, "typing is one step, or none: " + juce::String (steps()) + where);
+        }
+    }
+
+    // at the edge of the window the field stays inside; a band that goes takes it along; and a drag after a triple click counts
+    put (20.0f, 20000.0f);
+    st::testing::doubleClick (d, d.getCrossoverGrip (0).withY (70.0f).translated (2.0f, 0.0f));
+    if (auto* field = st::testing::openField (d)) check (d.getLocalBounds().contains (field->getBounds()), "the field stays in the window");
+    else check (false, "a field at the left edge");
+    put (500.0f, 4000.0f);
+    st::testing::doubleClick (d, d.getCrossoverGrip (1));
+    if (auto* field = st::testing::openField (d)) field->setText ("7000", false);
+    setParam (p, ids::numBands, 2.0f);
+    settle();
+    check (st::testing::openField (d) == nullptr, "the field goes with its crossover");
+    setParam (p, ids::numBands, 3.0f);
+    settle();
+    is (1, 4000.0f, "and changes nothing");
+    const auto grip = d.getCrossoverGrip (0);
+    st::testing::doubleClick (d, grip);
+    d.mouseDown (st::testing::mouseEvent (d, grip, 3));
+    d.mouseDrag (st::testing::mouseEvent (d, grip.translated (30.0f, 0.0f), 3));
+    check (st::testing::openField (d) == nullptr && split (0) > 520.0f, "a drag that begins with the third press of a triple click moves the crossover");
+    d.mouseUp (st::testing::mouseEvent (d, grip.translated (30.0f, 0.0f), 3));
+
+    // the menu that changes the latency leaves the wheel alone, the one beside it does not
+    for (auto* c : findChild<FooterBar> (*ed)->getChildren())
+        if (auto* menu = dynamic_cast<st::Dropdown*> (c))
+        {
+            auto& q = menu->getParameter();
+            q.setValueNotifyingHost (0.0f);
+            menu->mouseWheelMove (st::testing::mouseEvent (*menu, menu->getLocalBounds().toFloat().getCentre()), { 0.0f, -0.25f, false, false, false });
+            check ((q.getValue() > 0.0f) == (q.getParameterID() != ids::quality), q.getName (32) + (q.getParameterID() == ids::quality ? " leaves the wheel alone" : " takes the wheel"));
+        }
+
+   #if JUCE_MAC                                       // (elsewhere a menu opens at once)
+    struct Host : juce::AudioProcessorEditorHostContext
+    {
+        std::unique_ptr<juce::HostProvidedContextMenu> getContextMenuForParameter (const juce::AudioProcessorParameter* q) const override { asked = q; return {}; }
+        mutable const juce::AudioProcessorParameter* asked = nullptr;
+    };
+    for (const juce::String what : { "the grip of a crossover", "its line", "a band's handle", "an open area" })
+    {
+        ed.reset (p.createEditor());
+        ed->setSize (StSatEditor::designWidth, StSatEditor::designHeight);
+        auto& display = *findChild<MultibandDisplay> (*ed);
+        display.onBandSelected (0);
+        for (int i = 0; i < 90; ++i) display.advanceFrame (1.0 / 60.0);
+        Host context;
+        ed->setHostContext (&context);
+        const float y = display.getCrossoverGrip (1).y, x = display.getBandCentreX (1);
+        const auto at = what == "the grip of a crossover" ? display.getCrossoverGrip (1) : what == "its line" ? display.getCrossoverGrip (1).withY (70.0f)
+                      : what == "a band's handle" ? juce::Point<float> (x, y) : juce::Point<float> (x, 70.0f);
+        const juce::AudioProcessorParameter* expected = what == "an open area" ? nullptr : what == "a band's handle" ? &p.bandParam (1, "level") : &p.param (ids::crossover (1));
+        const auto now = juce::Time::getCurrentTime();
+        const juce::MouseEvent right (juce::Desktop::getInstance().getMainMouseSource(), at, M::rightButtonModifier, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, &display, &display, now, at, now, 1, false);
+        std::vector<float> before, after;
+        for (auto* q : p.getParameters()) before.push_back (q->getValue());
+        display.mouseDown (right);
+        display.mouseDrag (right.withNewPosition (at.translated (20.0f, 20.0f)));
+        display.mouseUp (right);
+        for (auto* q : p.getParameters()) after.push_back (q->getValue());
+        check (context.asked == expected && before == after, "a right-click on " + what + " opens " + (expected != nullptr ? "the menu of " + expected->getName (32) : juce::String ("nothing")) + " and moves nothing");
+        check (display.getSelectedBand() == (what.contains ("band") || what.contains ("area") ? 1 : 0), "and selects the band it is in: " + what);
+        ed.reset();                                   // before the message that would open it
+        st::pumpMessages (0.02);
+    }
+   #endif
+}
+
 /** The wheel as it comes from the system, through the window. After every event JUCE reports the resting mouse once more, and what
     is turned moves away from under it: all notches still reach what they began on, and nothing else. */
 static void testWheelAtRest()
@@ -1103,6 +1226,7 @@ static int runTests()
     testCrossoverModulation();
     testFooterModulation();
     testDisplayGestures();
+    testHandlesAnswer();
     testInterruptedGestures();
     testWheelAtRest();
 
@@ -1433,6 +1557,11 @@ struct SnapshotApp : juce::JUCEApplicationBase
             auto& d = *findChild<stsat::MultibandDisplay> (ed);
             const auto& m = d.getCrossoverModulation (1);
             d.mouseMove (st::testing::mouseEvent (d, { m.hi - 2.0f, m.y }));
+        } });
+        snap->jobs.push_back ({ splits, "26_crossover_typed", 1.0f, [] (juce::Component& ed)
+        {
+            auto& d = *findChild<stsat::MultibandDisplay> (ed);
+            st::testing::doubleClick (d, d.getCrossoverGrip (1));
         } });
         // the footer: modulated numbers, a source on its way to them, the longest texts with Delta on
         auto numbers = [&p, modulated]

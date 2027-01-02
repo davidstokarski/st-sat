@@ -34,6 +34,8 @@ public:
     void removeBand (int bandIndex);
     /** Move crossover `index` keeping all crossovers ordered with a minimum spacing. */
     void setCrossoverOrdered (int index, float hz, bool asGesture);
+    /** Where it may go, as near to `hz` as its neighbours let it. */
+    float orderCrossover (int index, float hz) const;
 
     juce::RangedAudioParameter& param (const juce::String& id) { return *apvts.getParameter (id); }
     juce::RangedAudioParameter& bandParam (int band, const juce::String& suffix) { return *apvts.getParameter (stsat::ids::band (band, suffix)); }

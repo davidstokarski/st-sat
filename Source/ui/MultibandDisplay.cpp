@@ -52,12 +52,13 @@ public:
 
     void showMenu()
     {
-        showContextMenuFor (param, {}, [this] (juce::PopupMenu& m) { if (binding.addMenuItems) binding.addMenuItems (m); }, [this]
-        {
-            owner.proc.undoManager.beginNewTransaction ("Reset crossover");
-            owner.proc.setCrossoverOrdered (index, param.convertFrom0to1 (param.getDefaultValue()), true);   // stays between its neighbours
-        });
+        showContextMenuFor (param, [this] (juce::PopupMenu& m) { m.addItem ("Enter value...", [this] { owner.typeCrossover (index); }); },
+                            [this] (juce::PopupMenu& m) { if (binding.addMenuItems) binding.addMenuItems (m); }, [this] { resetToDefault(); });
     }
+
+    /** As one gesture and undo step, between its neighbours. */
+    void setHz (float hz) { setNormalisedAsGesture (param.convertTo0to1 (owner.proc.orderCrossover (index, hz))); }
+    void resetToDefault() override { setHz (param.convertFrom0to1 (param.getDefaultValue())); }
 
 private:
     void valueChanged() override {}
@@ -163,6 +164,13 @@ juce::Rectangle<float> MultibandDisplay::gripBounds (int i) const
 {
     const float x = xForHz (xoverPos[(size_t) i].current);
     return juce::Rectangle<float> (26.0f, 30.0f).withCentre ({ x, lineY (x) });
+}
+
+/** The crossover's frequency, above its grip. */
+juce::Rectangle<float> MultibandDisplay::bubbleBounds (int i, float width) const
+{
+    const auto c = gripBounds (i).getCentre();
+    return juce::Rectangle<float> (width, 20.0f).withCentre ({ juce::jlimit (width * 0.5f + 4.0f, plot.getRight() - width * 0.5f - 4.0f, c.x), c.y - 28.5f });
 }
 
 float MultibandDisplay::easeWidth (int i) const
@@ -408,7 +416,8 @@ void MultibandDisplay::frame (double dt)
     // State that isn't animated (band count, styles, bypass, modulation dots) is looked at four times a second.
     sinceCheck += dt;
     const int nb = numBands();
-    if (nb != lastBandCount) st::WheelTurn::endAny();       // its band or crossover may be another one now
+    if (nb != lastBandCount) { st::WheelTurn::endAny(); valueEntry = {}; }      // its band or crossover may be another one now
+    if (entry != nullptr) entry->setBounds (bubbleBounds (typed, 72.0f).toNearestInt());
     if (nb != lastBandCount || drag.target != Target::none) { lastBandCount = nb; changed = true; }
 
     updateZones();
@@ -646,7 +655,7 @@ void MultibandDisplay::drawGrips (juce::Graphics& g)
             const auto txt = st::params::formatHz (crossover (i));
             g.setFont (st::fonts::semibold (11.5f));
             const float w = st::fonts::stringWidth (g.getCurrentFont(), txt) + 16.0f;
-            const auto bubble = juce::Rectangle<float> (w, 20.0f).withCentre ({ juce::jlimit (w * 0.5f + 4.0f, plot.getRight() - w * 0.5f - 4.0f, c.x), grip.getY() - 18.0f });
+            const auto bubble = bubbleBounds (i, w);
             g.setColour (t.bg1.withAlpha (0.92f * a));
             g.fillRoundedRectangle (bubble, 6.0f);
             g.setColour (juce::Colours::white.withAlpha (0.12f * a));
@@ -788,6 +797,7 @@ void MultibandDisplay::mouseDown (const juce::MouseEvent& e)
             if (zone.binding.depthBegin) zone.binding.depthBegin();
             return;
         }
+        if (e.mods.isCommandDown() || e.mods.isAltDown()) { drag = {}; zone.resetToDefault(); return; }      // like the knobs
         proc.undoManager.beginNewTransaction ("Move crossover");
         dragParam = &proc.param (ids::crossover (drag.index));
         dragStartValue = crossover (drag.index);
@@ -801,7 +811,12 @@ void MultibandDisplay::mouseDown (const juce::MouseEvent& e)
         if (onBandSelected) onBandSelected (selected);
     }
 
-    if (e.mods.isPopupMenu()) { drag = {}; return; }
+    if (e.mods.isPopupMenu())
+    {
+        if (drag.target == Target::handle && onLevelMenu) onLevelMenu (e);
+        drag = {};
+        return;
+    }
 
     proc.undoManager.beginNewTransaction ("Band level");
     if (drag.target == Target::handle && (e.mods.isCommandDown() || e.mods.isAltDown()))   // like the knobs
@@ -838,6 +853,7 @@ void MultibandDisplay::mouseDrag (const juce::MouseEvent& e)
     }
 
     const auto way = trail.move (e);
+    if (! way.isOrigin()) valueEntry = {};       // left open by the third press of a triple click: the drag counts
     if (drag.target == Target::crossover)
         proc.setCrossoverOrdered (drag.index, hzForX (xForHz (dragStartValue) + way.x), false);
     else
@@ -871,6 +887,12 @@ void MultibandDisplay::mouseDoubleClick (const juce::MouseEvent& e)
         return;
     }
 
+    if (h.target == Target::crossover)
+    {
+        if (! e.mods.isAnyModifierKeyDown() && ! e.mods.isPopupMenu()) typeCrossover (h.index);
+        return;
+    }
+
     if (h.target == Target::bandBody && numBands() < kMaxBands)
     {
         const int before = bandAtX (e.position.x);
@@ -879,6 +901,18 @@ void MultibandDisplay::mouseDoubleClick (const juce::MouseEvent& e)
         for (int i = 0; i < kMaxCrossovers; ++i) xoverPos[(size_t) i].snap (crossover (i));
         if (onBandSelected) onBandSelected (selected);
     }
+}
+
+void MultibandDisplay::typeCrossover (int i)
+{
+    if (i >= numBands() - 1) return;
+    auto& param = zones[(size_t) i]->getParameter();
+    typed = i;
+    entry = &valueEntry.open (*this, bubbleBounds (i, 72.0f).toNearestInt(), param.getText (param.getValue(), 32), [this, i] (const juce::String& text)
+    {
+        auto& zone = *zones[(size_t) i];
+        if (const auto v = st::params::readValue (zone.getParameter(), text)) zone.setHz (zone.getParameter().convertFrom0to1 (*v));
+    });
 }
 
 void MultibandDisplay::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)

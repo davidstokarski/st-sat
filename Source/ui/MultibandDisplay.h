@@ -5,7 +5,8 @@ namespace stsat
 {
 
 /** Full-window band display: one smooth level line across the window with a pill handle per band (drag = Level),
-    crossover lines with grip buttons, modulation dots, and behind them the analyser: the output in light grey and, glowing above
+    crossover lines with grip buttons (handles and crossovers answer like knobs: double-click types, Cmd / Ctrl- or Alt-click
+    resets, right-click opens the menu, the wheel turns), modulation dots, and behind them the analyser: the output in light grey and, glowing above
     it in the bands' colours, what the saturation adds. Everything eases (selection, hover, handle motion).
 
     Every crossover takes modulation like a knob: drop a source on its line or grip, or right-click it. The grip stays at the
@@ -20,6 +21,8 @@ public:
     std::function<void (int band)> onBandSelected;
     /** Double-click on a band's handle: its level wants to be typed. */
     std::function<void (int band)> onTypeLevel;
+    /** Right-click on a band's handle: the menu of its level. The band is selected by then. */
+    std::function<void (const juce::MouseEvent&)> onLevelMenu;
     void setSelectedBand (int b) { selected = b; }
     int getSelectedBand() const noexcept { return selected; }
 
@@ -112,6 +115,13 @@ private:
     int crossoverForDrop (juce::Point<float>) const;
     void setDropTarget (int);
     void drawCrossoverModulation (juce::Graphics&);
+
+    // typing a crossover's frequency, over the grip
+    st::ValueEntry valueEntry;
+    juce::Component::SafePointer<juce::TextEditor> entry;      // its field, while it is open
+    int typed = 0;
+    void typeCrossover (int i);
+    juce::Rectangle<float> bubbleBounds (int i, float width) const;
 
     std::array<st::Animated, kMaxBands> handleY, hoverAmt, selectAmt;
     std::array<st::Animated, kMaxCrossovers> xoverHover, xoverPos;

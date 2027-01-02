@@ -25,6 +25,8 @@ public:
     juce::Point<int> getSpaceAnchor() const;
     /** Opens the text field for the band's gain (the ring of the big knob). */
     void typeLevel() { drive->showRimTextEntry(); }
+    /** The same menu as a right-click on that ring, for one on the band's handle in the display. */
+    void showLevelMenu (const juce::MouseEvent&);
     std::function<void()> onRemoveBand;
     juce::Point<int> getDynamicsAnchor() const;   // local, top-centre of the dynamics knob
 

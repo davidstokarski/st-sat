@@ -28,7 +28,8 @@ Plugin-specific notes:
   at the global mix stage. With Delta off nothing of it runs and the sound is bit for bit what it was; keep it that way.
 - Mouse: handles and crossovers follow the pointer (`st::PointerTrail`), a band's open area, a depth bar and the wheel use the shell's speeds
   (`st_shell/ui/Gestures.h`). No numbers of its own here. The wheel stays with the band or crossover it began on while the pointer
-  rests (`MultibandDisplay::turnedOrAt`), and the band panel does not slide under it then.
+  rests (`MultibandDisplay::turnedOrAt`), and the band panel does not slide under it then. Handles and crossovers are typed, reset and
+  right-clicked like knobs; a handle hands its field and its menu to the ring of the band panel's big knob (`typeLevel`, `showLevelMenu`).
 - Verify: `StSatPluginTests` (stress), `StSatPluginTests --snapshot <dir>` (look at the PNGs), `auval -v aufx Stst StAu`.
   Website videos: `StSatPluginTests --video <dir> [scene ...]` (`tests/VideoRender.cpp`, on the shell's
   `st_shell/testing/st_video.h`): scenes drum-bus, vocal-space.

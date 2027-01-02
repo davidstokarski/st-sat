@@ -416,16 +416,20 @@ void StSatProcessor::remapRoutings (const std::function<int (int)>& mapBand, con
     }
 }
 
-void StSatProcessor::setCrossoverOrdered (int index, float hz, bool asGesture)
+float StSatProcessor::orderCrossover (int index, float hz) const
 {
-    const int nb = getNumBands();
-    if (! juce::isPositiveAndBelow (index, nb - 1)) return;
-
     constexpr float minRatio = 1.18f;
+    const int nb = getNumBands();
     const float lo = index > 0 ? apvts.getRawParameterValue (ids::crossover (index - 1))->load() * minRatio : 20.0f;
     const float hi = index < nb - 2 ? apvts.getRawParameterValue (ids::crossover (index + 1))->load() / minRatio : 20000.0f;
-    hz = juce::jlimit (lo, juce::jmax (lo, hi), hz);
+    return juce::jlimit (lo, juce::jmax (lo, hi), hz);
+}
 
+void StSatProcessor::setCrossoverOrdered (int index, float hz, bool asGesture)
+{
+    if (! juce::isPositiveAndBelow (index, getNumBands() - 1)) return;
+
+    hz = orderCrossover (index, hz);
     auto* p = apvts.getParameter (ids::crossover (index));
     if (asGesture) p->beginChangeGesture();
     p->setValueNotifyingHost (p->convertTo0to1 (hz));

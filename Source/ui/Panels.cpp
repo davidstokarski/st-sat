@@ -125,6 +125,12 @@ FloatingBandPanel::FloatingBandPanel (StSatProcessor& p, int b) : proc (p), band
     addAndMakeVisible (spaceDetail);
 }
 
+void FloatingBandPanel::showLevelMenu (const juce::MouseEvent& e)
+{
+    // the ring's half of the caption is the ring wherever its modulation arcs are
+    drive->mouseDown (e.getEventRelativeTo (drive.get()).withNewPosition (drive->getLocalBounds().toFloat().getBottomRight().translated (-2.0f, -2.0f)));
+}
+
 juce::Point<int> FloatingBandPanel::getSpaceAnchor() const
 {
     return { space->getBounds().getCentreX(), 0 };
@@ -460,6 +466,7 @@ FooterBar::FooterBar (StSatProcessor& p)
 {
     quality.setFlatStyle (true);
     quality.setCaption ("Oversampling");
+    quality.setTakesWheel (false);              // it changes the latency
     slope.setFlatStyle (true);
     slope.setCaption ("Slope");
     autoGain.setFlatStyle (true);

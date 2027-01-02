@@ -31,6 +31,7 @@ StSatEditor::StSatEditor (StSatProcessor& p)
     modOpen.snap ((bool) proc.uiState.getProperty ("modulationOpen", false) ? 1.0f : 0.0f);
     display.onBandSelected = [this] (int b) { selectBand (b); };
     display.onTypeLevel = [this] (int b) { selectBand (b); bandPanel->typeLevel(); };
+    display.onLevelMenu = [this] (const juce::MouseEvent& e) { bandPanel->showLevelMenu (e); };
     display.onFrame = [this] (double dt) { animate (dt); };
 
     footer.onAnalyzerModeChanged = [this] (int m)
