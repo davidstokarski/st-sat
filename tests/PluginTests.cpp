@@ -829,6 +829,32 @@ static void testFooterModulation()
         st::pumpMessages (0.15);
         check (! box (id)->getModulationBar().isEmpty(), id + " shows its range");
     }
+
+    // an LFO that takes Mix down to 0 % again and again: bands that change nothing stay flat, also at the crossover
+    for (float set : { 0.0f, 20.0f })
+    {
+        StSatProcessor q;
+        setParam (q, ids::numBands, 2.0f);
+        setParam (q, ids::crossover (0), 1000.0f);
+        setParam (q, ids::mix, set);
+        for (int b = 0; b < 2; ++b) setParam (q, ids::band (b, "bypass"), 1.0f);
+        q.modMatrix.addRouting (Source::lfo (0), ids::mix, 0.3f);
+        q.setPlayConfigDetails (2, 2, 48000.0, 256);
+        q.prepareToPlay (48000.0, 256);
+        juce::AudioBuffer<float> buf (2, 256);
+        juce::MidiBuffer midi;
+        float least = 1.0f, most = 0.0f;
+        for (int b = 0, pos = 0; b < 1000; ++b)
+        {
+            for (int i = 0; i < 256; ++i, ++pos)
+                for (int c = 0; c < 2; ++c) buf.setSample (c, i, 0.5f * (float) std::sin (juce::MathConstants<double>::twoPi * (pos % 48) / 48.0));
+            q.processBlock (buf, midi);
+            if (b < 100) continue;
+            least = juce::jmin (least, buf.getMagnitude (0, 0, 256));
+            most = juce::jmax (most, buf.getMagnitude (0, 0, 256));
+        }
+        check (least > 0.499f && most < 0.501f, "an LFO on Mix around " + juce::String (set) + " %: a tone at the crossover stays between " + juce::String (least, 4) + " and " + juce::String (most, 4) + ", not 0.5");
+    }
 }
 
 static int runTests()

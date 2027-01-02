@@ -566,7 +566,7 @@ void Engine::prepare (double sampleRate, int maxBlockSize, int channels)
     inGain.setCurrentAndTarget (juce::Decibels::decibelsToGain (global.inputGainDb));
     outGain.setCurrentAndTarget (juce::Decibels::decibelsToGain (global.outputGainDb));
     mixSmoother.setCurrentAndTarget (global.mix);
-    dryMatch.setCurrentAndTarget (global.mix > 0.0f ? 1.0f : 0.0f);
+    dryMatch.setCurrentAndTarget (global.mix > 0.0f || global.mixMoves ? 1.0f : 0.0f);
     deltaAmount.setCurrentAndTarget (global.delta ? 1.0f : 0.0f);
     panL.setCurrentAndTarget (1.0f);
     panR.setCurrentAndTarget (1.0f);
@@ -631,7 +631,7 @@ void Engine::setGlobal (const GlobalSettings& g) noexcept
     inGain.setTarget (juce::Decibels::decibelsToGain (g.inputGainDb));
     outGain.setTarget (juce::Decibels::decibelsToGain (g.outputGainDb));
     mixSmoother.setTarget (juce::jlimit (0.0f, 1.0f, g.mix));
-    dryMatch.setTarget (g.mix > 0.0f ? 1.0f : 0.0f);
+    dryMatch.setTarget (g.mix > 0.0f || g.mixMoves ? 1.0f : 0.0f);
     deltaAmount.setTarget (g.delta ? 1.0f : 0.0f);
     const float p = juce::jlimit (-1.0f, 1.0f, g.outputPan);
     panL.setTarget (p <= 0.0f ? 1.0f : std::cos (p * juce::MathConstants<float>::halfPi));
@@ -658,6 +658,7 @@ void Engine::process (juce::AudioBuffer<float>& buffer, int n) noexcept
     // The summed bands carry the crossover's phase shift, and a plain dry signal would cancel them around the crossovers.
     // So the dry side of the mix is the raw sum of the same split, kept in `osInput` before the bands are processed
     // (it also shares the oversampler's own phase). At 0 % (and bypass) it is the plain delayed input; `dryMatch` fades between the two.
+    // An LFO that touches 0 % doesn't get there: each of those fades would be a notch at the crossovers.
     const bool matchMoves = dryMatch.isSmoothing();
     const bool needSplitSum = ! mixUnity && (matchMoves || dryMatch.getCurrent() > 0.0f);
 

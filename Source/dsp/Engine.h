@@ -118,6 +118,7 @@ public:
         st::dsp::Crossover::Slope slope = st::dsp::Crossover::Slope::db24;
         int qualityIndex = 1;   // 0..3 -> 1x..8x
         float inputGainDb = 0.0f, outputGainDb = 0.0f, mix = 1.0f, outputPan = 0.0f;
+        bool mixMoves = false;  // modulated: the dry side stays the split's sum at 0 %, too
         bool delta = false;     // only what the bands add or take away: mix x (bands - their input), then output gain and pan
 
         ST_EQUAL_IF_ALL_MEMBERS_ARE (GlobalSettings)
@@ -164,7 +165,7 @@ private:
     juce::AudioBuffer<float> osInput, cleanSum, dryBuffer, ramps;
 
     st::dsp::LinearSmoother inGain, outGain, mixSmoother, panL, panR;
-    st::dsp::LinearSmoother dryMatch;   // the dry signal: 0 = plain delayed input (mix at 0 %, bypass), 1 = the split's raw sum
+    st::dsp::LinearSmoother dryMatch;   // the dry signal: 0 = plain delayed input (mix set to 0 %, bypass), 1 = the split's raw sum
     st::dsp::LinearSmoother deltaAmount;
     double baseRate = 48000.0;
     int maxBlock = 0, numCh = 2, currentFactor = -1;

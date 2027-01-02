@@ -163,6 +163,7 @@ void StSatProcessor::updateEngineSettings (bool modActive, bool tapping) noexcep
     g.outputGainDb = readVal (outGain);
     g.mix = readVal (mix) * 0.01f;
     g.outputPan = readVal (outPan) * 0.01f;
+    g.mixMoves = modActive && ! bypassAll.getBool() && mix.target >= 0 && modMatrix.isTargetModulated (mix.target);
     g.delta = deltaListen.getBool() && ! bypassAll.getBool();
     if (bypassAll.getBool()) g.inputGainDb = g.outputGainDb = g.mix = g.outputPan = 0.0f;   // the delayed dry signal alone
     for (int i = 0; i < kMaxCrossovers; ++i)
